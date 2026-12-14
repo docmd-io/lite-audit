@@ -1,0 +1,70 @@
+{
+  "name": "lite-audit",
+  "version": "0.1.0",
+  "description": "Ultra lightweight, CodeQL-aligned AST security, secret, privacy, and supply-chain scanner for JavaScript and TypeScript.",
+  "type": "module",
+  "bin": {
+    "lite-audit": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build >/dev/null && node --test"
+  },
+  "dependencies": {
+    "@babel/parser": "^8.1.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  },
+  "keywords": [
+    "sast",
+    "codeql",
+    "security",
+    "audit",
+    "static-analysis",
+    "secret-scanning",
+    "vulnerability-scanner",
+    "xss",
+    "redos",
+    "command-injection",
+    "supply-chain",
+    "privacy",
+    "sarif",
+    "github-actions",
+    "ast",
+    "lite",
+    "minimal",
+    "docmd",
+    "typescript",
+    "javascript",
+    "nodejs"
+  ],
+  "author": {
+    "name": "Ghazi",
+    "url": "https://mgks.dev"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/docmd-io/lite-audit.git"
+  },
+  "bugs": {
+    "url": "https://github.com/docmd-io/lite-audit/issues"
+  },
+  "homepage": "https://docmd.io",
+  "funding": "https://github.com/sponsors/docmd-io",
+  "license": "MIT"
+}

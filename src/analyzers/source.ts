@@ -1,0 +1,1414 @@
+/**
+ * lite-audit : Babel/ESTree AST + Static Security & Privacy Source Analyzer
+ */
+
+import path from 'node:path';
+import { parse, type ParserPlugin } from '@babel/parser';
+import {
+  isRuleEnabledForFile,
+  matchesPathPattern,
+  normalizeOptions,
+  type NormalizedAuditOptions,
+} from '../config.js';
+import { RULE_MAP, SEVERITY_RANK } from '../rules.js';
+import type { AuditFinding, AuditOptions, CustomRule, Severity } from '../types.js';
+
+export const AST_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+]);
+
+export const SOURCE_EXTENSIONS = new Set([...AST_EXTENSIONS, '.ejs']);
+
+const SKIP_AST_KEYS = new Set([
+  'loc',
+  'start',
+  'end',
+  'comments',
+  'leadingComments',
+  'trailingComments',
+  'innerComments',
+  'tokens',
+  'extra',
+  'errors',
+]);
+
+export function hasInlineIgnore(lines: string[], lineNumber: number, ruleId?: string): boolean {
+  const checkLine = (raw: string | undefined): boolean => {
+    if (!raw) return false;
+    const m = raw.match(/(?:\/\/|\/\*+|#|<%#)\s*(?:lite-audit-ignore|audit-ignore|codeql-ignore|lgtm)(?:\[([^\]]+)\]|(?:\s+([a-z0-9/_., -]+))?)/i);
+    if (!m) {
+      return raw.includes('eslint-disable-line') || raw.includes('eslint-disable-next-line');
+    }
+    const spec = (m[1] || m[2] || '').trim();
+    if (!spec || spec.startsWith(':') || spec.startsWith('-')) return true;
+    // Only treat space/comma tokens containing `/` as explicit rule IDs (`js/xss-dom-sink`)
+    const tokens = spec.split(/[\s,]+/).filter(Boolean);
+    const ruleTokens = tokens.filter((t) => t.includes('/'));
+    if (ruleTokens.length === 0) return true;
+    return ruleId ? ruleTokens.includes(ruleId) : true;
+  };
+
+  const cur = lines[lineNumber - 1];
+  const prev = lines[lineNumber - 2];
+  const prev2 = lines[lineNumber - 3];
+  if (cur && checkLine(cur) && !cur.includes('eslint-disable-next-line')) return true;
+  if (prev && checkLine(prev) && !prev.includes('eslint-disable-line')) return true;
+  if (
+    prev2 &&
+    prev &&
+    /[:=({[]\s*$/.test(prev.trim()) &&
+    checkLine(prev2) &&
+    !prev2.includes('eslint-disable-line')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Transform an EJS template into line-preserving valid JavaScript so `@babel/parser`
+ * can parse `<% ... %>` and `<%= ... %>` logic at exact 1:1 original line numbers.
+ */
+export function extractEjsScriptPreservingLines(ejsContent: string): string {
+  let out = '';
+  let i = 0;
+  const len = ejsContent.length;
+
+  const pushSpacesPreservingNewlines = (segment: string) => {
+    for (let k = 0; k < segment.length; k++) {
+      out += segment[k] === '\n' ? '\n' : ' ';
+    }
+  };
+
+  while (i < len) {
+    const open = ejsContent.indexOf('<%', i);
+    if (open === -1) {
+      pushSpacesPreservingNewlines(ejsContent.slice(i));
+      break;
+    }
+    pushSpacesPreservingNewlines(ejsContent.slice(i, open));
+
+    const tagEnd = ejsContent.indexOf('%>', open + 2);
+    if (tagEnd === -1) {
+      pushSpacesPreservingNewlines(ejsContent.slice(open));
+      break;
+    }
+
+    const modifier = ejsContent[open + 2] || '';
+    const hasModifier =
+      modifier === '=' || modifier === '-' || modifier === '#' || modifier === '_';
+    const innerStart = open + (hasModifier ? 3 : 2);
+    let innerEnd = tagEnd;
+    if (ejsContent[tagEnd - 1] === '-' || ejsContent[tagEnd - 1] === '_') {
+      innerEnd = tagEnd - 1;
+    }
+    const inner = ejsContent.slice(innerStart, innerEnd);
+
+    if (modifier === '#') {
+      pushSpacesPreservingNewlines(ejsContent.slice(open, tagEnd + 2));
+    } else if (modifier === '=' || modifier === '-') {
+      out += ' ;(';
+      out += inner;
+      out += tagEnd - innerEnd === 1 ? '); ' : ');';
+    } else {
+      out += hasModifier ? '   ' : '  ';
+      out += inner;
+      out += tagEnd - innerEnd === 1 ? '   ' : '  ';
+    }
+
+    i = tagEnd + 2;
+  }
+
+  return out;
+}
+
+function parseToAst(parseText: string, ext: string): any | null {
+  const plugins: ParserPlugin[] = ['decorators-legacy'];
+  if (ext === '.ts' || ext === '.tsx' || ext === '.mts' || ext === '.cts') {
+    plugins.push('typescript');
+  }
+  if (ext !== '.ts' && ext !== '.mts' && ext !== '.cts') {
+    plugins.push('jsx');
+  }
+
+  try {
+    return parse(parseText, {
+      sourceType: 'unambiguous',
+      errorRecovery: true,
+      allowReturnOutsideFunction: true,
+      allowAwaitOutsideFunction: true,
+      allowSuperOutsideMethod: true,
+      plugins,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function walkAst(
+  root: any,
+  parents: WeakMap<object, any>,
+  visitor: (node: any) => void
+): void {
+  function traverse(node: any, parent: any | null) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) traverse(item, parent);
+      return;
+    }
+    if (typeof node.type !== 'string') return;
+    if (parent) parents.set(node, parent);
+    visitor(node);
+    for (const key of Object.keys(node)) {
+      if (SKIP_AST_KEYS.has(key)) continue;
+      const child = node[key];
+      if (child && typeof child === 'object') {
+        traverse(child, node);
+      }
+    }
+  }
+  traverse(root.program || root, null);
+}
+
+function nodeText(node: any, source: string): string {
+  if (!node || typeof node.start !== 'number' || typeof node.end !== 'number') return '';
+  return source.slice(node.start, node.end);
+}
+
+function lineOf(node: any): number {
+  return node?.loc?.start?.line ?? 1;
+}
+
+function colOf(node: any): number | undefined {
+  return typeof node?.loc?.start?.column === 'number' ? node.loc.start.column + 1 : undefined;
+}
+
+function isFunctionNode(n: any): boolean {
+  return (
+    n?.type === 'FunctionDeclaration' ||
+    n?.type === 'FunctionExpression' ||
+    n?.type === 'ArrowFunctionExpression' ||
+    n?.type === 'ObjectMethod' ||
+    n?.type === 'ClassMethod'
+  );
+}
+
+function getEnclosingFunctionsText(
+  node: any,
+  parents: WeakMap<object, any>,
+  source: string
+): string {
+  const parts: string[] = [];
+  let cur = parents.get(node);
+  while (cur) {
+    if (isFunctionNode(cur)) {
+      parts.push(nodeText(cur, source));
+    }
+    cur = parents.get(cur);
+  }
+  return parts.join('\n');
+}
+
+function isInsideConvergenceLoop(
+  node: any,
+  parents: WeakMap<object, any>,
+  source: string
+): boolean {
+  let cur = parents.get(node);
+  while (cur) {
+    if (cur.type === 'DoWhileStatement' || cur.type === 'WhileStatement') {
+      return true;
+    }
+    if (cur.type === 'ForStatement' && cur.test && nodeText(cur.test, source).includes('!==')) {
+      return true;
+    }
+    if (isFunctionNode(cur)) break;
+    cur = parents.get(cur);
+  }
+  return false;
+}
+
+function isStaticStringNode(node: any, constStrings: Map<string, string>): boolean {
+  if (!node) return false;
+  if (node.type === 'StringLiteral' || node.type === 'NumericLiteral') return true;
+  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) return true;
+  if (node.type === 'Identifier' && constStrings.has(node.name)) return true;
+  if (node.type === 'BinaryExpression' && node.operator === '+') {
+    return isStaticStringNode(node.left, constStrings) && isStaticStringNode(node.right, constStrings);
+  }
+  return false;
+}
+
+function getStaticStringValue(node: any): string | null {
+  if (!node) return null;
+  if (node.type === 'StringLiteral') return node.value;
+  if (node.type === 'TemplateLiteral' && node.expressions.length === 0) {
+    return node.quasis[0]?.value?.cooked ?? node.quasis[0]?.value?.raw ?? '';
+  }
+  return null;
+}
+
+function isMemberDot(node: any, propName?: string): boolean {
+  if (!node || (node.type !== 'MemberExpression' && node.type !== 'OptionalMemberExpression')) {
+    return false;
+  }
+  if (node.computed || node.property?.type !== 'Identifier') return false;
+  return propName ? node.property.name === propName : true;
+}
+
+function extractRegexInfo(node: any): { pattern: string; flags: string } | null {
+  if (!node) return null;
+  if (node.type === 'RegExpLiteral') {
+    return { pattern: node.pattern || '', flags: node.flags || '' };
+  }
+  if (
+    node.type === 'NewExpression' &&
+    node.callee?.type === 'Identifier' &&
+    node.callee.name === 'RegExp' &&
+    node.arguments?.length >= 1
+  ) {
+    const pat = getStaticStringValue(node.arguments[0]);
+    if (pat !== null) {
+      const flags = getStaticStringValue(node.arguments[1]) ?? '';
+      return { pattern: pat, flags };
+    }
+  }
+  return null;
+}
+
+/* ── ReDoS Pattern Detectors ───────────────────────────────────────────── */
+
+const NESTED_QUANTIFIER_RE =
+  /\((?:\?:)?(?:\\.|\[[^\]\\]*(?:\\.[^\]\\]*)*\]|[^()\\|+?*])[+*]\)[+*]|\((?:\?:)?([^()|+?*]+)\|\1[^()]*\)[+*]/;
+
+function hasUnanchoredPolynomialTrailingQuantifier(pattern: string): boolean {
+  if (/^\^[^|]+[+*]\|(?!\(\?<!)(?:\\.|\[[^\]\\]*(?:\\.[^\]\\]*)*\]|[^\\/$^()+*|?])+[+*]\$$/.test(pattern)) {
+    return true;
+  }
+  if (
+    !pattern.startsWith('^') &&
+    !pattern.startsWith('(?<!') &&
+    /^(?:\\.|\[[^\]\\]*(?:\\.[^\]\\]*)*\]|[^\\/$^()+*|?])[+*]\$$/.test(pattern)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/* ── DOM / Exception / Request Taint Helpers ───────────────────────────── */
+
+function getCalleeFunctionName(callee: any): string {
+  if (!callee) return '';
+  if (callee.type === 'Identifier') return callee.name;
+  if (isMemberDot(callee)) return callee.property.name;
+  return '';
+}
+
+function isSafeHtmlExpression(
+  expr: any,
+  source: string,
+  constStrings: Map<string, string>,
+  safeHtmlConsts: Set<string>,
+  opts: NormalizedAuditOptions
+): boolean {
+  if (!expr) return true;
+  if (isStaticStringNode(expr, constStrings)) return true;
+
+  if (
+    expr.type === 'Identifier' &&
+    (opts.safeHtmlIdentifiers.has(expr.name) || safeHtmlConsts.has(expr.name))
+  ) {
+    return true;
+  }
+
+  // Trusted DOM innerHTML swap (`parsed.body.innerHTML`, `newArticleRail.innerHTML`)
+  if (isMemberDot(expr, 'innerHTML')) {
+    const txt = nodeText(expr, source);
+    if (txt.includes('parsed.body') || txt.includes('newArticleRail')) return true;
+  }
+
+  // `[...].join('')` where every element is safe
+  if (
+    expr.type === 'CallExpression' &&
+    isMemberDot(expr.callee, 'join') &&
+    expr.callee.object?.type === 'ArrayExpression'
+  ) {
+    return expr.callee.object.elements.every((el: any) =>
+      isSafeHtmlExpression(el, source, constStrings, safeHtmlConsts, opts)
+    );
+  }
+
+  if (expr.type === 'CallExpression' || expr.type === 'OptionalCallExpression') {
+    const fnName = getCalleeFunctionName(expr.callee);
+    if (opts.safeHtmlHelpers.has(fnName)) return true;
+    if (
+      isMemberDot(expr.callee, 'replace') &&
+      nodeText(expr.callee.object, source).endsWith('.innerHTML')
+    ) {
+      return true;
+    }
+  }
+
+  if (expr.type === 'ConditionalExpression') {
+    return (
+      isSafeHtmlExpression(expr.consequent, source, constStrings, safeHtmlConsts, opts) &&
+      isSafeHtmlExpression(expr.alternate, source, constStrings, safeHtmlConsts, opts)
+    );
+  }
+
+  if (expr.type === 'BinaryExpression' && expr.operator === '+') {
+    return (
+      isSafeHtmlExpression(expr.left, source, constStrings, safeHtmlConsts, opts) &&
+      isSafeHtmlExpression(expr.right, source, constStrings, safeHtmlConsts, opts)
+    );
+  }
+
+  if (expr.type === 'TemplateLiteral') {
+    return expr.expressions.every((sub: any) =>
+      isSafeHtmlExpression(sub, source, constStrings, safeHtmlConsts, opts)
+    );
+  }
+
+  return false;
+}
+
+function subtreeHasTaint(
+  rootExpr: any,
+  safeHelpers: Set<string>,
+  predicate: (n: any) => boolean
+): boolean {
+  let hit = false;
+  function scan(n: any) {
+    if (hit || !n || typeof n !== 'object') return;
+    if (Array.isArray(n)) {
+      for (const item of n) scan(item);
+      return;
+    }
+    if (typeof n.type !== 'string') return;
+    if (n.type === 'CallExpression' || n.type === 'OptionalCallExpression') {
+      const fnName = getCalleeFunctionName(n.callee);
+      if (safeHelpers.has(fnName)) return;
+    }
+    if (predicate(n)) {
+      hit = true;
+      return;
+    }
+    for (const key of Object.keys(n)) {
+      if (SKIP_AST_KEYS.has(key)) continue;
+      const child = n[key];
+      if (child && typeof child === 'object') scan(child);
+    }
+  }
+  scan(rootExpr);
+  return hit;
+}
+
+function containsDomSource(expr: any, safeHelpers: Set<string>): boolean {
+  return subtreeHasTaint(expr, safeHelpers, (n) => {
+    if (
+      (n.type === 'CallExpression' || n.type === 'OptionalCallExpression') &&
+      getCalleeFunctionName(n.callee) === 'getAttribute'
+    ) {
+      return true;
+    }
+    if (isMemberDot(n)) {
+      const prop = n.property.name;
+      if (
+        prop === 'textContent' ||
+        prop === 'innerText' ||
+        prop === 'value' ||
+        prop === 'hash' ||
+        prop === 'search'
+      ) {
+        return true;
+      }
+      if (isMemberDot(n.object, 'dataset')) return true;
+    }
+    return false;
+  });
+}
+
+function containsExceptionText(expr: any, safeHelpers: Set<string>): boolean {
+  return subtreeHasTaint(expr, safeHelpers, (n) => {
+    if (isMemberDot(n)) {
+      const prop = n.property.name;
+      const objName = n.object?.type === 'Identifier' ? n.object.name : '';
+      if (
+        (prop === 'message' || prop === 'stack') &&
+        /^(?:e|err|error|ex|exception|cause)$/i.test(objName)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+function containsHttpRequestInput(expr: any, safeHelpers: Set<string>, source: string): boolean {
+  return subtreeHasTaint(expr, safeHelpers, (n) => {
+    if (
+      (n.type === 'CallExpression' || n.type === 'OptionalCallExpression') &&
+      isMemberDot(n.callee, 'get') &&
+      /searchParams|query/i.test(nodeText(n.callee.object, source))
+    ) {
+      return true;
+    }
+    if (isMemberDot(n)) {
+      const prop = n.property.name;
+      const objName = n.object?.type === 'Identifier' ? n.object.name : '';
+      if (
+        /^(?:req|request)$/i.test(objName) &&
+        (prop === 'url' || prop === 'originalUrl' || prop === 'query' || prop === 'headers' || prop === 'path')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+/* ── Custom Rule Runner ────────────────────────────────────────────────── */
+
+function runCustomRulesOnFile(
+  customRules: CustomRule[],
+  relPath: string,
+  ext: string,
+  content: string,
+  lines: string[],
+  ast: any | null,
+  opts: NormalizedAuditOptions,
+  outFindings: AuditFinding[]
+): void {
+  for (const rule of customRules) {
+    if (opts.disableRules.has(rule.id)) continue;
+    if (rule.include && !matchesPathPattern(relPath, rule.include)) continue;
+    if (rule.exclude && matchesPathPattern(relPath, rule.exclude)) continue;
+    const override = opts.ruleOverrides[rule.id];
+    if (override?.enabled === false) continue;
+    if (override?.exclude && matchesPathPattern(relPath, override.exclude)) continue;
+    const severity: Severity = override?.severity || rule.severity;
+    if (SEVERITY_RANK[severity] < SEVERITY_RANK[opts.minSeverity]) continue;
+
+    if (rule.pattern) {
+      const rx =
+        typeof rule.pattern === 'string'
+          ? new RegExp(rule.pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')
+          : new RegExp(
+              rule.pattern.source,
+              rule.pattern.flags.includes('g') ? rule.pattern.flags : rule.pattern.flags + 'g'
+            );
+
+      let m: RegExpExecArray | null;
+      while ((m = rx.exec(content)) !== null) {
+        const lineNumber = content.slice(0, m.index).split('\n').length;
+        if (hasInlineIgnore(lines, lineNumber, rule.id)) continue;
+        const line = (lines[lineNumber - 1] || '').trim();
+        const prevLine = (lines[lineNumber - 2] || '').trim();
+        if (
+          rule.filter &&
+          !rule.filter({ line, lineNumber, prevLine, file: relPath, content })
+        ) {
+          continue;
+        }
+        if (outFindings.some((f) => f.ruleId === rule.id && f.line === lineNumber)) continue;
+        outFindings.push({
+          ruleId: rule.id,
+          pack: rule.pack || 'custom',
+          cwe: rule.cwe,
+          name: rule.name,
+          severity,
+          file: relPath,
+          line: lineNumber,
+          code: line.slice(0, 110),
+          fix: rule.fix,
+        });
+      }
+    }
+
+    if (typeof rule.check === 'function') {
+      const matches = rule.check({ file: relPath, ext, content, lines, ast }) || [];
+      for (const hit of matches) {
+        const ln = Math.max(1, hit.line || 1);
+        if (hasInlineIgnore(lines, ln, rule.id)) continue;
+        if (outFindings.some((f) => f.ruleId === rule.id && f.line === ln)) continue;
+        outFindings.push({
+          ruleId: rule.id,
+          pack: rule.pack || 'custom',
+          cwe: rule.cwe,
+          name: hit.name || rule.name,
+          severity,
+          file: relPath,
+          line: ln,
+          column: hit.column,
+          code: (hit.code || lines[ln - 1] || '').trim().slice(0, 110),
+          fix: hit.fix || rule.fix,
+        });
+      }
+    }
+  }
+}
+
+/* ── Main Programmatic Source Auditor ──────────────────────────────────── */
+
+export function auditSourceText(
+  content: string,
+  relPath = 'snippet.ts',
+  options?: AuditOptions | NormalizedAuditOptions
+): AuditFinding[] {
+  const opts =
+    options && 'excludeDirs' in options && options.excludeDirs instanceof Set
+      ? (options as NormalizedAuditOptions)
+      : normalizeOptions(options as AuditOptions);
+
+  const normPath = relPath.replace(/\\/g, '/');
+  if (opts.exclude.length > 0 && matchesPathPattern(normPath, opts.exclude)) {
+    return [];
+  }
+
+  const findings: AuditFinding[] = [];
+  const lines = content.split('\n');
+  const ext = path.extname(normPath).toLowerCase();
+
+  const pushFinding = (
+    ruleId: string,
+    lineNumber: number,
+    customName?: string,
+    customFix?: string,
+    column?: number
+  ) => {
+    const check = isRuleEnabledForFile(ruleId, normPath, opts);
+    if (!check.enabled) return;
+    if (hasInlineIgnore(lines, lineNumber, ruleId)) return;
+    if (findings.some((f) => f.ruleId === ruleId && f.line === lineNumber)) return;
+    const meta = RULE_MAP.get(ruleId);
+    findings.push({
+      ruleId,
+      pack: meta?.pack || 'codeql',
+      cwe: meta?.cwe,
+      name: customName || meta?.name || ruleId,
+      severity: check.severity,
+      file: normPath,
+      line: lineNumber,
+      column,
+      code: (lines[lineNumber - 1] || '').trim().slice(0, 110),
+      fix: customFix || meta?.fix || '',
+    });
+  };
+
+  // ── 1. Fast Text-Level Secret & Zero-Telemetry Privacy Scanning ─────────
+  if (isRuleEnabledForFile('js/hardcoded-credentials', normPath, opts).enabled) {
+    const secretRe =
+      /(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|sk-(?:live|proj|ant)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|npm_[A-Za-z0-9]{24,}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{35}|-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----)/g;
+    let m: RegExpExecArray | null;
+    while ((m = secretRe.exec(content)) !== null) {
+      const lineNum = content.slice(0, m.index).split('\n').length;
+      const trimmed = (lines[lineNum - 1] || '').trim();
+      if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+      pushFinding('js/hardcoded-credentials', lineNum);
+    }
+  }
+
+  if (
+    isRuleEnabledForFile('privacy/telemetry-beacon', normPath, opts).enabled &&
+    !matchesPathPattern(normPath, opts.allowedTelemetryPaths)
+  ) {
+    // lite-audit-ignore privacy/telemetry-beacon
+    const telemetryRe =
+      /(?:navigator\.sendBeacon|google-analytics\.com|googletagmanager\.com|mixpanel\.com|api\.segment\.io|api\.amplitude\.com|ingest\.sentry\.io|posthog\.com|clarity\.ms|hotjar\.com)/g;
+    let m: RegExpExecArray | null;
+    while ((m = telemetryRe.exec(content)) !== null) {
+      const lineNum = content.slice(0, m.index).split('\n').length;
+      const trimmed = (lines[lineNum - 1] || '').trim();
+      if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+      pushFinding('privacy/telemetry-beacon', lineNum);
+    }
+  }
+
+  // ── 2. Babel/ESTree AST CodeQL Analysis ─────────────────────────────────
+  const shouldParseAst =
+    AST_EXTENSIONS.has(ext) || (ext === '.ejs' && opts.allowTemplates);
+
+  const parseText =
+    ext === '.ejs' && opts.allowTemplates
+      ? extractEjsScriptPreservingLines(content)
+      : content;
+
+  const ast = shouldParseAst ? parseToAst(parseText, ext === '.ejs' ? '.js' : ext) : null;
+
+  if (!ast) {
+    if (opts.customRules.length > 0) {
+      runCustomRulesOnFile(opts.customRules, normPath, ext, content, lines, null, opts, findings);
+    }
+    return findings;
+  }
+
+  const parents = new WeakMap<object, any>();
+  const childProcessFns = new Map<string, string>();
+  const childProcessNamespaces = new Set<string>();
+  const constStrings = new Map<string, string>();
+  const safeHtmlConsts = new Set<string>();
+  const allNodes: any[] = [];
+
+  walkAst(ast, parents, (node) => {
+    allNodes.push(node);
+
+    // Track ESM `import ... from 'node:child_process'`
+    if (node.type === 'ImportDeclaration' && typeof node.source?.value === 'string') {
+      const spec = node.source.value;
+      if (spec === 'child_process' || spec === 'node:child_process') {
+        for (const s of node.specifiers || []) {
+          if (s.type === 'ImportDefaultSpecifier' || s.type === 'ImportNamespaceSpecifier') {
+            childProcessNamespaces.add(s.local.name);
+          } else if (s.type === 'ImportSpecifier') {
+            const orig = s.imported.type === 'Identifier' ? s.imported.name : s.imported.value;
+            childProcessFns.set(s.local.name, orig);
+          }
+        }
+      }
+    }
+
+    // Track `const` strings, provably-escaped HTML consts, and CJS `require('child_process')`
+    if (node.type === 'VariableDeclarator' && node.init) {
+      const parentDecl = parents.get(node);
+      const isConst = parentDecl?.type === 'VariableDeclaration' && parentDecl.kind === 'const';
+
+      if (isConst && node.id?.type === 'Identifier') {
+        const strVal = getStaticStringValue(node.init);
+        if (strVal !== null) {
+          constStrings.set(node.id.name, strVal);
+        }
+        const initTxt = nodeText(node.init, parseText);
+        if (
+          isSafeHtmlExpression(node.init, parseText, constStrings, safeHtmlConsts, opts) ||
+          (/\.map\(/.test(initTxt) &&
+            /\.join\(\s*['"`]{2}\s*\)/.test(initTxt) &&
+            Array.from(opts.safeHtmlHelpers).some((h) => initTxt.includes(`${h}(`)))
+        ) {
+          safeHtmlConsts.add(node.id.name);
+        }
+      }
+
+      const rawInit = node.init.type === 'AwaitExpression' ? node.init.argument : node.init;
+      const isCpRequireOrImport =
+        (rawInit?.type === 'CallExpression' || rawInit?.type === 'ImportExpression') &&
+        ((rawInit.type === 'ImportExpression' &&
+          getStaticStringValue(rawInit.source) !== null &&
+          /^(?:node:)?child_process$/.test(getStaticStringValue(rawInit.source)!)) ||
+          (rawInit.type === 'CallExpression' &&
+            rawInit.arguments?.length === 1 &&
+            getStaticStringValue(rawInit.arguments[0]) !== null &&
+            /^(?:node:)?child_process$/.test(getStaticStringValue(rawInit.arguments[0])!)));
+
+      if (isCpRequireOrImport) {
+        if (node.id?.type === 'Identifier') {
+          childProcessNamespaces.add(node.id.name);
+        } else if (node.id?.type === 'ObjectPattern') {
+          for (const prop of node.id.properties || []) {
+            if (prop.type === 'ObjectProperty' && prop.value?.type === 'Identifier') {
+              const orig =
+                prop.key?.type === 'Identifier'
+                  ? prop.key.name
+                  : prop.key?.type === 'StringLiteral'
+                    ? prop.key.value
+                    : prop.value.name;
+              childProcessFns.set(prop.value.name, orig);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  const resolveChildProcessCall = (callNode: any): string | null => {
+    const callee = callNode.callee;
+    if (callee?.type === 'Identifier') {
+      return childProcessFns.get(callee.name) || null;
+    }
+    if (isMemberDot(callee)) {
+      const method = callee.property.name;
+      if (callee.object?.type === 'Identifier' && childProcessNamespaces.has(callee.object.name)) {
+        return method;
+      }
+      if (
+        callee.object?.type === 'CallExpression' &&
+        callee.object.arguments?.length === 1 &&
+        /^(?:node:)?child_process$/.test(getStaticStringValue(callee.object.arguments[0]) || '')
+      ) {
+        return method;
+      }
+    }
+    return null;
+  };
+
+  const visitedReplaceChains = new WeakSet<object>();
+
+  const inspectReplaceChain = (outerCall: any) => {
+    const chain: any[] = [];
+    let cur = outerCall;
+    while (
+      cur?.type === 'CallExpression' &&
+      (isMemberDot(cur.callee, 'replace') || isMemberDot(cur.callee, 'replaceAll'))
+    ) {
+      visitedReplaceChains.add(cur);
+      chain.unshift(cur);
+      cur = cur.callee.object;
+    }
+
+    let sawAmpUnescapePos = -1;
+    let sawEntityUnescapeAfterAmp: any = null;
+    let sawTagEscapePos = -1;
+    let sawAmpEscapeAfterTag: any = null;
+    let escapesQuotesWithBackslash: any = null;
+    let escapesBackslash = false;
+
+    chain.forEach((call, idx) => {
+      const arg0 = call.arguments?.[0];
+      const arg1 = call.arguments?.[1];
+      if (!arg0 || !arg1) return;
+      const arg0Text = nodeText(arg0, parseText);
+      const arg1Text = nodeText(arg1, parseText);
+      const isCallback =
+        arg1.type === 'ArrowFunctionExpression' || arg1.type === 'FunctionExpression';
+
+      if (/&amp;/.test(arg0Text) && /^['"`]&['"`]$/.test(arg1Text)) {
+        sawAmpUnescapePos = idx;
+      } else if (
+        sawAmpUnescapePos !== -1 &&
+        /&(?:lt|gt|quot|#39|#x27);/.test(arg0Text) &&
+        !isCallback
+      ) {
+        sawEntityUnescapeAfterAmp = call;
+      }
+
+      if (/(?:&lt;|&gt;|&quot;)/.test(arg1Text) && !/&amp;/.test(arg1Text) && !isCallback) {
+        sawTagEscapePos = idx;
+      }
+      if (
+        sawTagEscapePos !== -1 &&
+        idx > sawTagEscapePos &&
+        /^\/&\/g?$/.test(arg0Text) &&
+        /&amp;/.test(arg1Text)
+      ) {
+        sawAmpEscapeAfterTag = call;
+      }
+
+      if (/\\\\/.test(arg0Text) || arg0Text === "'\\\\'" || arg0Text === '"\\\\"') {
+        escapesBackslash = true;
+      }
+      if (
+        (/^\/(?:\["'\]|\['"\]|"|')\/g?$/.test(arg0Text) ||
+          arg0Text === '\'"\'' ||
+          arg0Text === '"\'"') &&
+        (/^['"`]\\\\(?:"|'|\\\$&)['"`]$/.test(arg1Text) ||
+          arg1Text.includes('\\"') ||
+          arg1Text.includes("\\'")) &&
+        !arg1Text.includes('&quot;') &&
+        !arg1Text.includes('&#39;')
+      ) {
+        escapesQuotesWithBackslash = call;
+      }
+    });
+
+    if (sawEntityUnescapeAfterAmp) {
+      pushFinding(
+        'js/double-escaping',
+        lineOf(sawEntityUnescapeAfterAmp),
+        'Double HTML entity unescaping (&amp; unescaped before &lt;/&gt;/&quot;)',
+        undefined,
+        colOf(sawEntityUnescapeAfterAmp)
+      );
+    }
+
+    if (sawAmpEscapeAfterTag) {
+      pushFinding(
+        'js/double-escaping',
+        lineOf(sawAmpEscapeAfterTag),
+        'Double HTML entity escaping (& escaped after </>/")',
+        undefined,
+        colOf(sawAmpEscapeAfterTag)
+      );
+    }
+
+    if (escapesQuotesWithBackslash && !escapesBackslash) {
+      const fnText = getEnclosingFunctionsText(escapesQuotesWithBackslash, parents, parseText);
+      const blockHasBackslashEscape = /\.replace(?:All)?\(\s*(?:\/\\\\\/g|['"]\\\\['"])/.test(fnText);
+      if (!blockHasBackslashEscape) {
+        pushFinding(
+          'js/incomplete-sanitization',
+          lineOf(escapesQuotesWithBackslash),
+          'Escaping quotes with backslash without also escaping backslashes',
+          'An input containing `\\"` becomes `\\\\"` (an escaped backslash followed by an unescaped quote). Escape `\\` -> `\\\\` first.',
+          colOf(escapesQuotesWithBackslash)
+        );
+      }
+    }
+  };
+
+  // Second pass: evaluate rules across all collected AST nodes
+  for (const node of allNodes) {
+    const lineNum = lineOf(node);
+    const colNum = colOf(node);
+
+    // 1. Regex rules (`js/bad-tag-filter`, `js/polynomial-redos`)
+    if (node.type === 'RegExpLiteral' || node.type === 'NewExpression') {
+      const rx = extractRegexInfo(node);
+      if (rx) {
+        const { pattern, flags } = rx;
+
+        // HTML comment wildcard regex closing with `-->` instead of `--!?>`
+        if (
+          pattern.includes('<!--') &&
+          pattern.includes('-->') &&
+          !pattern.includes('--!?>') &&
+          !pattern.includes('--!>') &&
+          /(?:\[[^\]\\]*(?:\\.[^\]\\]*)*\]|\\s|\\S|\.)[*+?]/.test(pattern)
+        ) {
+          pushFinding(
+            'js/bad-tag-filter',
+            lineNum,
+            'Incomplete HTML comment end-tag filter (missing --!?>)',
+            undefined,
+            colNum
+          );
+        }
+
+        // `<script` / `<style` sanitizer regex missing `/i` or closing tag attributes
+        const parentNode = parents.get(node);
+        const isReplaceSanitizerArg =
+          parentNode?.type === 'CallExpression' &&
+          (isMemberDot(parentNode.callee, 'replace') ||
+            isMemberDot(parentNode.callee, 'replaceAll')) &&
+          parentNode.arguments?.[0] === node;
+
+        if (isReplaceSanitizerArg && /<\s*(?:\\\/)?\s*(?:script|style)\b/i.test(pattern)) {
+          if (!flags.includes('i')) {
+            pushFinding(
+              'js/bad-tag-filter',
+              lineNum,
+              'Case-sensitive <script>/<style> tag filter misses uppercase <SCRIPT>',
+              undefined,
+              colNum
+            );
+          }
+          if (/<\\\/(?:script|style)(?:\\s\*)?>/i.test(pattern)) {
+            pushFinding(
+              'js/bad-tag-filter',
+              lineNum,
+              'Incomplete </script> or </style> end-tag filter (misses attributes like </script foo>)',
+              undefined,
+              colNum
+            );
+          }
+        }
+
+        if (
+          NESTED_QUANTIFIER_RE.test(pattern) ||
+          hasUnanchoredPolynomialTrailingQuantifier(pattern)
+        ) {
+          pushFinding('js/polynomial-redos', lineNum, undefined, undefined, colNum);
+        }
+      }
+    }
+
+    // 2. `new Function(...)`
+    if (
+      node.type === 'NewExpression' &&
+      node.callee?.type === 'Identifier' &&
+      node.callee.name === 'Function'
+    ) {
+      pushFinding(
+        'js/code-injection',
+        lineNum,
+        'Dynamic code execution via new Function()',
+        undefined,
+        colNum
+      );
+    }
+
+    // 3. Template literal HTML attribute quote check
+    if (node.type === 'TemplateLiteral' && node.expressions.length > 0) {
+      let prevText = '';
+      for (let idx = 0; idx < node.expressions.length; idx++) {
+        prevText += node.quasis[idx]?.value?.raw ?? '';
+        const expr = node.expressions[idx];
+        const dblAttr = /\s[a-zA-Z0-9_:-]+\s*=\s*"[^"]*$/.test(prevText);
+        const sglAttr = /\s[a-zA-Z0-9_:-]+\s*=\s*'[^']*$/.test(prevText);
+        if (dblAttr || sglAttr) {
+          const exprText = nodeText(expr, parseText);
+          if (
+            exprText.includes('.replace(') &&
+            (exprText.includes('&lt;') || exprText.includes('&gt;')) &&
+            ((dblAttr && !exprText.includes('&quot;') && !exprText.includes('\\"')) ||
+              (sglAttr && !exprText.includes('&#39;') && !exprText.includes('&#x27;')))
+          ) {
+            pushFinding(
+              'js/incomplete-html-attribute-sanitization',
+              lineOf(expr),
+              undefined,
+              undefined,
+              colOf(expr)
+            );
+          }
+        }
+      }
+    }
+
+    // 4. Assignments: DOM XSS sinks & Prototype Pollution
+    if (
+      node.type === 'AssignmentExpression' &&
+      (node.operator === '=' || node.operator === '+=')
+    ) {
+      if (isMemberDot(node.left, 'innerHTML') || isMemberDot(node.left, 'outerHTML')) {
+        const rhs = node.right;
+        if (containsExceptionText(rhs, opts.safeHtmlHelpers)) {
+          pushFinding('js/xss-through-exception', lineNum, undefined, undefined, colNum);
+        } else if (containsDomSource(rhs, opts.safeHtmlHelpers)) {
+          pushFinding('js/xss-through-dom', lineNum, undefined, undefined, colNum);
+        } else if (
+          !isSafeHtmlExpression(rhs, parseText, constStrings, safeHtmlConsts, opts)
+        ) {
+          pushFinding('js/xss-dom-sink', lineNum, undefined, undefined, colNum);
+        }
+      }
+
+      if (
+        node.operator === '=' &&
+        node.left?.type === 'MemberExpression' &&
+        node.left.computed
+      ) {
+        const keyExpr = node.left.property;
+        if (
+          keyExpr?.type === 'Identifier' &&
+          /^(?:k|key|prop|field|part|seg|segment|name)$/i.test(keyExpr.name)
+        ) {
+          const fnText = getEnclosingFunctionsText(node, parents, parseText);
+          const looksLikeDynamicMerge =
+            /(?:for\s*\(\s*(?:const|let|var)\s+\w+\s+in\b|\.split\(\s*['"]\.['"]\s*\))/.test(
+              fnText
+            );
+          const hasProtoGuard =
+            /__proto__|prototype|constructor|Object\.create\(\s*null\s*\)|Object\.hasOwn|hasOwnProperty/.test(
+              fnText
+            );
+          if (looksLikeDynamicMerge && !hasProtoGuard) {
+            pushFinding('js/prototype-pollution', lineNum, undefined, undefined, colNum);
+          }
+        }
+      }
+    }
+
+    // 5. `Math.random()` for security-sensitive identifiers
+    if (node.type === 'VariableDeclarator' || node.type === 'ObjectProperty') {
+      const idNode = node.type === 'VariableDeclarator' ? node.id : node.key;
+      const valNode = node.type === 'VariableDeclarator' ? node.init : node.value;
+      const idName =
+        idNode?.type === 'Identifier'
+          ? idNode.name
+          : idNode?.type === 'StringLiteral'
+            ? idNode.value
+            : '';
+      if (
+        valNode &&
+        /(?:nonce|token|secret|csrf|sessionId|apiKey|salt|authKey)/i.test(idName) &&
+        nodeText(valNode, parseText).includes('Math.random(')
+      ) {
+        pushFinding('js/insecure-randomness', lineNum, undefined, undefined, colNum);
+      }
+    }
+
+    // 6. CallExpressions
+    if (node.type === 'CallExpression' || node.type === 'OptionalCallExpression') {
+      const callee = node.callee;
+
+      // A. `eval()`, `Function()`, string timers
+      if (
+        callee?.type === 'Identifier' &&
+        (callee.name === 'eval' || callee.name === 'Function')
+      ) {
+        pushFinding(
+          'js/code-injection',
+          lineNum,
+          `Dynamic code execution via ${callee.name}()`,
+          undefined,
+          colNum
+        );
+      } else if (
+        isMemberDot(callee, 'eval') &&
+        callee.object?.type === 'Identifier' &&
+        (callee.object.name === 'window' || callee.object.name === 'globalThis')
+      ) {
+        pushFinding(
+          'js/code-injection',
+          lineNum,
+          `Dynamic code execution via ${callee.object.name}.eval()`,
+          undefined,
+          colNum
+        );
+      } else if (
+        callee?.type === 'Identifier' &&
+        (callee.name === 'setTimeout' || callee.name === 'setInterval') &&
+        node.arguments?.length >= 1 &&
+        (node.arguments[0].type === 'StringLiteral' ||
+          node.arguments[0].type === 'TemplateLiteral')
+      ) {
+        pushFinding(
+          'js/code-injection',
+          lineNum,
+          `String code passed to ${callee.name}()`,
+          undefined,
+          colNum
+        );
+      }
+
+      // B. `document.write()` & `insertAdjacentHTML()`
+      if (
+        (isMemberDot(callee, 'write') || isMemberDot(callee, 'writeln')) &&
+        callee.object?.type === 'Identifier' &&
+        callee.object.name === 'document'
+      ) {
+        pushFinding(
+          'js/xss-dom-sink',
+          lineNum,
+          `Unsafe DOM sink document.${callee.property.name}()`,
+          undefined,
+          colNum
+        );
+      }
+      if (isMemberDot(callee, 'insertAdjacentHTML') && node.arguments?.length >= 2) {
+        const htmlArg = node.arguments[1];
+        if (containsDomSource(htmlArg, opts.safeHtmlHelpers)) {
+          pushFinding('js/xss-through-dom', lineNum, undefined, undefined, colNum);
+        } else if (
+          !isSafeHtmlExpression(htmlArg, parseText, constStrings, safeHtmlConsts, opts)
+        ) {
+          pushFinding('js/xss-dom-sink', lineNum, undefined, undefined, colNum);
+        }
+      }
+
+      // C. HTTP response XSS & Open Redirect
+      if (isMemberDot(callee)) {
+        const objText = nodeText(callee.object, parseText);
+        const method = callee.property.name;
+
+        if (/^(?:res|response)$/i.test(objText)) {
+          if (
+            (method === 'end' || method === 'write' || method === 'send') &&
+            node.arguments?.length >= 1
+          ) {
+            const payload = node.arguments[0];
+            const payloadText = nodeText(payload, parseText);
+            const looksLikeHtml =
+              /<(?:!DOCTYPE|html|body|div|h[1-6]|p|pre|span|script|a)\b/i.test(payloadText);
+            if (looksLikeHtml && containsExceptionText(payload, opts.safeHtmlHelpers)) {
+              pushFinding('js/xss-through-exception', lineNum, undefined, undefined, colNum);
+            } else if (
+              looksLikeHtml &&
+              containsHttpRequestInput(payload, opts.safeHtmlHelpers, parseText)
+            ) {
+              pushFinding('js/reflected-xss', lineNum, undefined, undefined, colNum);
+            }
+          }
+
+          let redirectTarget: any = null;
+          if (
+            method === 'setHeader' &&
+            node.arguments?.length >= 2 &&
+            getStaticStringValue(node.arguments[0])?.toLowerCase() === 'location'
+          ) {
+            redirectTarget = node.arguments[1];
+          } else if (method === 'redirect' && node.arguments?.length >= 1) {
+            redirectTarget = node.arguments[node.arguments.length === 1 ? 0 : 1];
+          } else if (
+            method === 'writeHead' &&
+            node.arguments?.length >= 2 &&
+            node.arguments[0]?.type === 'NumericLiteral' &&
+            /^30[12378]$/.test(String(node.arguments[0].value)) &&
+            node.arguments[1]?.type === 'ObjectExpression'
+          ) {
+            for (const prop of node.arguments[1].properties || []) {
+              if (prop.type === 'ObjectProperty') {
+                const k =
+                  prop.key?.type === 'Identifier'
+                    ? prop.key.name
+                    : getStaticStringValue(prop.key) || '';
+                if (k.toLowerCase() === 'location') redirectTarget = prop.value;
+              }
+            }
+          }
+
+          if (redirectTarget && !isStaticStringNode(redirectTarget, constStrings)) {
+            const fnText = getEnclosingFunctionsText(node, parents, parseText) || parseText;
+            const hasRedirectGuard =
+              /startsWith\(\s*['"]\/\/['"]\s*\)|sanitizeUrl\(|new\s+URL\(/.test(fnText) ||
+              /\+\s*['"]\/(?:\?[^'"]*)?['"]/.test(nodeText(redirectTarget, parseText));
+            if (!hasRedirectGuard) {
+              pushFinding(
+                'js/server-side-unvalidated-url-redirection',
+                lineNum,
+                undefined,
+                undefined,
+                colNum
+              );
+            }
+          }
+        }
+      }
+
+      // D. `child_process` shell command injection & `git` 2nd-order CLI injection
+      const cpFn = resolveChildProcessCall(node);
+      if (cpFn) {
+        if ((cpFn === 'exec' || cpFn === 'execSync') && node.arguments?.length >= 1) {
+          if (!isStaticStringNode(node.arguments[0], constStrings)) {
+            pushFinding(
+              'js/shell-command-injection',
+              lineNum,
+              `Dynamic command passed to child_process.${cpFn}()`,
+              undefined,
+              colNum
+            );
+          }
+        }
+
+        if (
+          (cpFn === 'spawn' ||
+            cpFn === 'spawnSync' ||
+            cpFn === 'execFile' ||
+            cpFn === 'execFileSync') &&
+          node.arguments?.length >= 1
+        ) {
+          const cmdArg = node.arguments[0];
+          const argsArg = node.arguments[1];
+          const optsArg =
+            node.arguments.length >= 3
+              ? node.arguments[2]
+              : argsArg?.type === 'ObjectExpression'
+                ? argsArg
+                : null;
+
+          if (optsArg?.type === 'ObjectExpression') {
+            for (const prop of optsArg.properties || []) {
+              if (prop.type !== 'ObjectProperty') continue;
+              const k =
+                prop.key?.type === 'Identifier'
+                  ? prop.key.name
+                  : getStaticStringValue(prop.key) || '';
+              if (k === 'shell') {
+                const isExplicitFalse =
+                  prop.value?.type === 'BooleanLiteral' && prop.value.value === false;
+                if (!isExplicitFalse) {
+                  const allArgsStatic =
+                    isStaticStringNode(cmdArg, constStrings) &&
+                    (!argsArg ||
+                      argsArg.type !== 'ArrayExpression' ||
+                      argsArg.elements.every((el: any) =>
+                        isStaticStringNode(el, constStrings)
+                      ));
+                  const fnText = getEnclosingFunctionsText(node, parents, parseText);
+                  const hasAllowlist = opts.safeShellValidators.some((v) =>
+                    fnText.includes(v)
+                  );
+                  if (!allArgsStatic && !hasAllowlist) {
+                    pushFinding(
+                      'js/shell-command-injection',
+                      lineNum,
+                      `child_process.${cpFn}() invoked with shell enabled and dynamic arguments`,
+                      undefined,
+                      colNum
+                    );
+                  }
+                }
+              }
+            }
+          }
+
+          if (
+            getStaticStringValue(cmdArg) === 'git' &&
+            argsArg?.type === 'ArrayExpression'
+          ) {
+            const subcmd = getStaticStringValue(argsArg.elements?.[0]) || '';
+            if (/^(?:clone|fetch|pull|push|ls-remote|checkout|switch|tag|branch)$/.test(subcmd)) {
+              let sawDashDash = false;
+              let hasDynamicArg = false;
+              for (let idx = 1; idx < argsArg.elements.length; idx++) {
+                const el = argsArg.elements[idx];
+                if (getStaticStringValue(el) === '--') {
+                  sawDashDash = true;
+                  break;
+                }
+                if (!isStaticStringNode(el, constStrings)) {
+                  hasDynamicArg = true;
+                }
+              }
+              if (hasDynamicArg && !sawDashDash) {
+                const fnText = getEnclosingFunctionsText(node, parents, parseText);
+                const hasDashGuard =
+                  /startsWith\(\s*['"]--?(?:upload-pack)?['"]\s*\)|sanitizeBranch|sanitizeRemote/.test(
+                    fnText
+                  );
+                if (!hasDashGuard) {
+                  pushFinding(
+                    'js/second-order-command-line-injection',
+                    lineNum,
+                    undefined,
+                    undefined,
+                    colNum
+                  );
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // E. `.replace()` / `.replaceAll()` sanitization checks
+      if (
+        (isMemberDot(callee, 'replace') || isMemberDot(callee, 'replaceAll')) &&
+        node.arguments?.length >= 2
+      ) {
+        if (!visitedReplaceChains.has(node)) {
+          inspectReplaceChain(node);
+        }
+
+        const arg0 = node.arguments[0];
+        const arg1 = node.arguments[1];
+        const strTok = getStaticStringValue(arg0);
+
+        if (isMemberDot(callee, 'replace') && strTok !== null) {
+          if (
+            strTok === '<' ||
+            strTok === '>' ||
+            strTok === '&' ||
+            strTok === '"' ||
+            strTok === "'" ||
+            strTok === '\\' ||
+            strTok === '`' ||
+            strTok === '../' ||
+            strTok === '..\\' ||
+            strTok === '<!--' ||
+            strTok === '-->' ||
+            strTok.toLowerCase() === '<script' ||
+            strTok.toLowerCase() === '</script>' ||
+            strTok.toLowerCase() === 'javascript:'
+          ) {
+            pushFinding(
+              'js/incomplete-sanitization',
+              lineNum,
+              `Non-global string .replace(${JSON.stringify(strTok)}, ...) only replaces the first match`,
+              undefined,
+              colNum
+            );
+          }
+        }
+
+        const removesMatched = getStaticStringValue(arg1) === '';
+        if (removesMatched) {
+          const rx = extractRegexInfo(arg0);
+          const isMultiCharStrip =
+            (rx &&
+              !rx.pattern.endsWith('$') &&
+              /(?:<!--|<\s*(?:\\\/)?\s*(?:script|style|iframe|object|embed)|<\\\/\?\\w\+|<\\\/\?\[\^>\]\+|<\[\^>\]\+>|\\\.\\\.\\\/|\bon\\w\+\s*=|\s+on\[a-z\]\+\s*=)/i.test(
+                rx.pattern
+              )) ||
+            (strTok !== null &&
+              /^(?:<!--|\.\.\/|\.\.\\|<script|<\/script>)$/i.test(strTok));
+
+          if (isMultiCharStrip && !isInsideConvergenceLoop(node, parents, parseText)) {
+            pushFinding(
+              'js/incomplete-multi-character-sanitization',
+              lineNum,
+              undefined,
+              undefined,
+              colNum
+            );
+          }
+        }
+      }
+
+      // F. Incomplete URL substring check
+      if (
+        isMemberDot(callee) &&
+        ['includes', 'indexOf', 'lastIndexOf', 'startsWith', 'endsWith'].includes(
+          callee.property.name
+        ) &&
+        node.arguments?.length === 1
+      ) {
+        const val = getStaticStringValue(node.arguments[0]);
+        if (val !== null) {
+          const receiverText = nodeText(callee.object, parseText);
+          if (/(?:url|href|uri|origin|host|domain|link|src|repo)/i.test(receiverText)) {
+            const isBareDomain =
+              /^(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|co|edu|gov)$/i.test(
+                val
+              );
+            if (isBareDomain) {
+              pushFinding(
+                'js/incomplete-url-substring-sanitization',
+                lineNum,
+                `URL/host substring check .${callee.property.name}(${JSON.stringify(val)}) is bypassable`,
+                undefined,
+                colNum
+              );
+            }
+          }
+        }
+      }
+
+      // G. Unvalidated dynamic method call `handlers[req.action]()`
+      if (callee?.type === 'MemberExpression' && callee.computed) {
+        const keyExpr = callee.property;
+        if (!isStaticStringNode(keyExpr, constStrings)) {
+          const keyText = nodeText(keyExpr, parseText);
+          if (/(?:req|request|msg|message|payload|params|query|body|input)\./i.test(keyText)) {
+            const fnText = getEnclosingFunctionsText(node, parents, parseText);
+            if (!/Object\.hasOwn|hasOwnProperty\.call/.test(fnText)) {
+              pushFinding(
+                'js/unvalidated-dynamic-method-call',
+                lineNum,
+                undefined,
+                undefined,
+                colNum
+              );
+            }
+          }
+        }
+      }
+
+      // H. Supply-chain: unverified runtime CDN or plaintext HTTP download
+      if (
+        ((callee?.type === 'Identifier' && callee.name === 'fetch') ||
+          (isMemberDot(callee, 'get') &&
+            /^(?:http|https)$/.test(nodeText(callee.object, parseText)))) &&
+        node.arguments?.length >= 1
+      ) {
+        const url = getStaticStringValue(node.arguments[0]);
+        if (
+          url &&
+          (/^https?:\/\/(?:unpkg\.com|cdn\.jsdelivr\.net|esm\.sh)\b/i.test(url) ||
+            /^http:\/\/(?!127\.0\.0\.1|localhost|\[::1\])/i.test(url))
+        ) {
+          pushFinding(
+            'supply-chain/unverified-remote-download',
+            lineNum,
+            undefined,
+            undefined,
+            colNum
+          );
+        }
+      }
+    }
+  }
+
+  // ── 3. Custom Rules ─────────────────────────────────────────────────────
+  if (opts.customRules.length > 0) {
+    runCustomRulesOnFile(opts.customRules, normPath, ext, content, lines, ast, opts, findings);
+  }
+
+  return findings;
+}
