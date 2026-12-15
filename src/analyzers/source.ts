@@ -288,7 +288,8 @@ function extractRegexInfo(node: any): { pattern: string; flags: string } | null 
 const NESTED_QUANTIFIER_RE =
   /\((?:\?:)?(?:\\.|\[[^\]\\]*(?:\\.[^\]\\]*)*\]|[^()\\|+?*])[+*]\)[+*]|\((?:\?:)?([^()|+?*]+)\|\1[^()]*\)[+*]/;
 
-function hasUnanchoredPolynomialTrailingQuantifier(pattern: string): boolean {
+function hasPolynomialReDoS(pattern: string): boolean {
+  if (NESTED_QUANTIFIER_RE.test(pattern)) return true;
   if (/^\^[^|]+[+*]\|(?!\(\?<!)(?:\\.|\[[^\]\\]*(?:\\.[^\]\\]*)*\]|[^\\/$^()+*|?])+[+*]\$$/.test(pattern)) {
     return true;
   }
@@ -296,6 +297,18 @@ function hasUnanchoredPolynomialTrailingQuantifier(pattern: string): boolean {
     !pattern.startsWith('^') &&
     !pattern.startsWith('(?<!') &&
     /^(?:\\.|\[[^\]\\]*(?:\\.[^\]\\]*)*\]|[^\\/$^()+*|?])[+*]\$$/.test(pattern)
+  ) {
+    return true;
+  }
+  // Unanchored `(^|\s+)...` or `(?:^|\s+)...` backtracks quadratically on repeated whitespace
+  if (/^\((?:\?:)?\^\|\\s[+*]\)/.test(pattern) && !pattern.endsWith('$')) {
+    return true;
+  }
+  // Unanchored separator alternation with trailing `.+` before `$` (e.g. `(?:^|[/\\])...(?:\..+)?$`)
+  if (
+    /^\((?:\?:)?\^\|\[[^\]]*(?:\/|\\\\)[^\]]*\]\)/.test(pattern) &&
+    pattern.endsWith('$') &&
+    /(?:\.\+|\.\*)/.test(pattern)
   ) {
     return true;
   }
@@ -652,6 +665,8 @@ export function auditSourceText(
   const parents = new WeakMap<object, any>();
   const childProcessFns = new Map<string, string>();
   const childProcessNamespaces = new Set<string>();
+  const fsFns = new Map<string, string>();
+  const fsNamespaces = new Set<string>();
   const constStrings = new Map<string, string>();
   const safeHtmlConsts = new Set<string>();
   const allNodes: any[] = [];
@@ -669,6 +684,20 @@ export function auditSourceText(
           } else if (s.type === 'ImportSpecifier') {
             const orig = s.imported.type === 'Identifier' ? s.imported.name : s.imported.value;
             childProcessFns.set(s.local.name, orig);
+          }
+        }
+      } else if (
+        spec === 'fs' ||
+        spec === 'node:fs' ||
+        spec === 'fs/promises' ||
+        spec === 'node:fs/promises'
+      ) {
+        for (const s of node.specifiers || []) {
+          if (s.type === 'ImportDefaultSpecifier' || s.type === 'ImportNamespaceSpecifier') {
+            fsNamespaces.add(s.local.name);
+          } else if (s.type === 'ImportSpecifier') {
+            const orig = s.imported.type === 'Identifier' ? s.imported.name : s.imported.value;
+            fsFns.set(s.local.name, orig);
           }
         }
       }
@@ -705,6 +734,34 @@ export function auditSourceText(
             rawInit.arguments?.length === 1 &&
             getStaticStringValue(rawInit.arguments[0]) !== null &&
             /^(?:node:)?child_process$/.test(getStaticStringValue(rawInit.arguments[0])!)));
+
+      const isFsRequireOrImport =
+        (rawInit?.type === 'CallExpression' || rawInit?.type === 'ImportExpression') &&
+        ((rawInit.type === 'ImportExpression' &&
+          getStaticStringValue(rawInit.source) !== null &&
+          /^(?:node:)?fs(?:\/promises)?$/.test(getStaticStringValue(rawInit.source)!)) ||
+          (rawInit.type === 'CallExpression' &&
+            rawInit.arguments?.length === 1 &&
+            getStaticStringValue(rawInit.arguments[0]) !== null &&
+            /^(?:node:)?fs(?:\/promises)?$/.test(getStaticStringValue(rawInit.arguments[0])!)));
+
+      if (isFsRequireOrImport) {
+        if (node.id?.type === 'Identifier') {
+          fsNamespaces.add(node.id.name);
+        } else if (node.id?.type === 'ObjectPattern') {
+          for (const prop of node.id.properties || []) {
+            if (prop.type === 'ObjectProperty' && prop.value?.type === 'Identifier') {
+              const orig =
+                prop.key?.type === 'Identifier'
+                  ? prop.key.name
+                  : prop.key?.type === 'StringLiteral'
+                    ? prop.key.value
+                    : prop.value.name;
+              fsFns.set(prop.value.name, orig);
+            }
+          }
+        }
+      }
 
       if (isCpRequireOrImport) {
         if (node.id?.type === 'Identifier') {
@@ -746,6 +803,44 @@ export function auditSourceText(
     }
     return null;
   };
+
+  const resolveFsCall = (callNode: any): string | null => {
+    const callee = callNode.callee;
+    if (callee?.type === 'Identifier') {
+      return fsFns.get(callee.name) || null;
+    }
+    if (isMemberDot(callee)) {
+      const method = callee.property.name;
+      if (callee.object?.type === 'Identifier' && fsNamespaces.has(callee.object.name)) {
+        return method;
+      }
+      if (
+        isMemberDot(callee.object, 'promises') &&
+        callee.object.object?.type === 'Identifier' &&
+        fsNamespaces.has(callee.object.object.name)
+      ) {
+        return method;
+      }
+    }
+    return null;
+  };
+
+  const FS_PATH_SINK_METHODS = new Set([
+    'readFile',
+    'readFileSync',
+    'stat',
+    'statSync',
+    'lstat',
+    'lstatSync',
+    'realpath',
+    'realpathSync',
+    'createReadStream',
+    'open',
+    'access',
+    'unlink',
+    'writeFile',
+    'writeFileSync',
+  ]);
 
   const visitedReplaceChains = new WeakSet<object>();
 
@@ -908,10 +1003,7 @@ export function auditSourceText(
           }
         }
 
-        if (
-          NESTED_QUANTIFIER_RE.test(pattern) ||
-          hasUnanchoredPolynomialTrailingQuantifier(pattern)
-        ) {
+        if (hasPolynomialReDoS(pattern)) {
           pushFinding('js/polynomial-redos', lineNum, undefined, undefined, colNum);
         }
       }
@@ -1267,6 +1359,52 @@ export function auditSourceText(
         }
       }
 
+      // D2. `fs` path injection inside HTTP request handlers (`js/path-injection`)
+      const fsFn = resolveFsCall(node);
+      if (fsFn && FS_PATH_SINK_METHODS.has(fsFn) && node.arguments?.length >= 1) {
+        const pathArg = node.arguments[0];
+        if (!isStaticStringNode(pathArg, constStrings)) {
+          const pathArgText = nodeText(pathArg, parseText).trim();
+          const fnText = getEnclosingFunctionsText(node, parents, parseText);
+          // Require an actual HTTP handler function (req/res parameters + request input), not a SW string mentioning `request.url`
+          const hasHttpHandlerSig =
+            /\(\s*(?:async\s+)?(?:\{[^}]*\}|\w*req(?:uest)?\w*)\s*(?::[^,)]+)?\s*,\s*\w*res(?:ponse)?\w*/i.test(
+              fnText
+            ) && /\b(?:req|request)\.(?:url|originalUrl|path|params|query)\b/.test(fnText);
+          if (hasHttpHandlerSig && pathArgText) {
+            // Check whether pathArgText (or its base identifier inside `path.join(base, 'literal')`) has a single startsWith() barrier
+            const baseVarMatch = pathArgText.match(
+              /^path\.(?:join|resolve)\(\s*([A-Za-z_$][\w$]*)\s*,\s*['"`][^'"`]+['"`]\s*\)$/
+            );
+            const targetVar = baseVarMatch ? baseVarMatch[1] : pathArgText;
+            const escapedArg = targetVar.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const hasStartsWithBarrier =
+              new RegExp(`!${escapedArg}\\.startsWith\\(`).test(fnText) ||
+              new RegExp(`if\\s*\\(\\s*${escapedArg}\\.startsWith\\(`).test(fnText);
+            const hasCompoundedEqBarrier = new RegExp(
+              `${escapedArg}\\s*!==\\s*\\w+\\s*&&\\s*!${escapedArg}\\.startsWith\\(`
+            ).test(fnText);
+            // Allow constants resolved directly from a root literal (e.g. `fallbackPath = safePath(publicDir, 'index.html')`)
+            const isStaticRootDerived =
+              pathArgText.includes('__dirname') ||
+              pathArgText.includes('process.cwd()') ||
+              /path\.resolve\(\s*['"`]/.test(pathArgText) ||
+              new RegExp(
+                `const\\s+${escapedArg}\\s*=\\s*[\\w$.]+\\(\\s*[A-Za-z_$][\\w$]*\\s*,\\s*['"\`][^'"\`]+['"\`]\\s*\\)`
+              ).test(fnText);
+            if (!isStaticRootDerived && (!hasStartsWithBarrier || hasCompoundedEqBarrier)) {
+              pushFinding(
+                'js/path-injection',
+                lineNum,
+                `HTTP-derived path passed to fs.${fsFn}() without explicit startsWith() containment barrier`,
+                undefined,
+                colNum
+              );
+            }
+          }
+        }
+      }
+
       // E. `.replace()` / `.replaceAll()` sanitization checks
       if (
         (isMemberDot(callee, 'replace') || isMemberDot(callee, 'replaceAll')) &&
@@ -1310,16 +1448,39 @@ export function auditSourceText(
         const removesMatched = getStaticStringValue(arg1) === '';
         if (removesMatched) {
           const rx = extractRegexInfo(arg0);
+          const isHtmlTagOrEventRegex =
+            Boolean(
+              rx &&
+                !rx.pattern.endsWith('$') &&
+                /(?:<\s*(?:\\\/)?\s*(?:script|style|foreignObject|iframe|object|embed)\b|\bon\\w\+\s*=|\s+on\[a-z\]\+\s*=)/i.test(
+                  rx.pattern
+                )
+            );
           const isMultiCharStrip =
+            isHtmlTagOrEventRegex ||
             (rx &&
               !rx.pattern.endsWith('$') &&
-              /(?:<!--|<\s*(?:\\\/)?\s*(?:script|style|iframe|object|embed)|<\\\/\?\\w\+|<\\\/\?\[\^>\]\+|<\[\^>\]\+>|\\\.\\\.\\\/|\bon\\w\+\s*=|\s+on\[a-z\]\+\s*=)/i.test(
+              /(?:<!--|<\\\/\?\\w\+|<\\\/\?\[\^>\]\+|<\[\^>\]\+>|\\\.\\\.\\\/)/i.test(
                 rx.pattern
               )) ||
             (strTok !== null &&
               /^(?:<!--|\.\.\/|\.\.\\|<script|<\/script>)$/i.test(strTok));
 
-          if (isMultiCharStrip && !isInsideConvergenceLoop(node, parents, parseText)) {
+          // CodeQL flags chained regex HTML `<script>`/`on*=` stripping even inside `do...while` loops
+          const isChainedReplace =
+            (callee.object?.type === 'CallExpression' &&
+              (isMemberDot(callee.object.callee, 'replace') ||
+                isMemberDot(callee.object.callee, 'replaceAll'))) ||
+            (parents.get(node)?.type === 'MemberExpression' &&
+              parents.get(node).object === node &&
+              (parents.get(node).property?.name === 'replace' ||
+                parents.get(node).property?.name === 'replaceAll'));
+
+          if (
+            isMultiCharStrip &&
+            (!isInsideConvergenceLoop(node, parents, parseText) ||
+              (isHtmlTagOrEventRegex && isChainedReplace))
+          ) {
             pushFinding(
               'js/incomplete-multi-character-sanitization',
               lineNum,
@@ -1342,12 +1503,23 @@ export function auditSourceText(
         const val = getStaticStringValue(node.arguments[0]);
         if (val !== null) {
           const receiverText = nodeText(callee.object, parseText);
-          if (/(?:url|href|uri|origin|host|domain|link|src|repo)/i.test(receiverText)) {
-            const isBareDomain =
-              /^(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|co|edu|gov)$/i.test(
+          // Skip exact array-membership lookups like `hrefs.includes('https://example.com/page')`
+          const isPluralCollectionIncludes =
+            callee.property.name === 'includes' &&
+            /(?:^|\.)(?:hrefs|urls|uris|links|origins|hosts|domains|allowedUrls|allowedOrigins|list|items)$/i.test(
+              receiverText.trim()
+            );
+          const isHttpPrefixLiteral = /^https?:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+/i.test(val);
+          const isUrlReceiver =
+            /(?:url|href|uri|origin|host|domain|link|src|repo|sitemap|location|redirect|target|referr?er)/i.test(
+              receiverText
+            );
+          if (!isPluralCollectionIncludes && (isUrlReceiver || isHttpPrefixLiteral)) {
+            const isDomainOrUrlSubstring =
+              /^(?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|app|co|edu|gov)(?:\/[^\s'"]*)?$/i.test(
                 val
               );
-            if (isBareDomain) {
+            if (isDomainOrUrlSubstring) {
               pushFinding(
                 'js/incomplete-url-substring-sanitization',
                 lineNum,

@@ -1,6 +1,6 @@
 {
   "name": "lite-audit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Ultra lightweight, CodeQL-aligned AST security, secret, privacy, and supply-chain scanner for JavaScript and TypeScript.",
   "type": "module",
   "bin": {

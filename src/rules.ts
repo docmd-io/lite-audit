@@ -31,14 +31,14 @@ export const RULE_CATALOG: readonly RuleDefinition[] = [
   },
   {
     id: 'js/incomplete-multi-character-sanitization',
-    name: 'Single-pass multi-character HTML or path stripping',
+    name: 'Incomplete multi-character HTML or path stripping',
     pack: 'codeql',
     severity: 'HIGH',
     cwe: 'CWE-116',
     cvss: '7.5',
     description:
-      'Detects single-pass `.replace()` stripping of multi-character sequences (`<!--`, `<script`, `<[^>]+>`, `../`, `on*=`) where nested tokens reassemble after one pass.',
-    fix: 'Apply multi-character `.replace()` sanitizers iteratively inside a `do { prev = s; s = s.replace(...); } while (s !== prev)` loop.',
+      'Detects single-pass `.replace()` stripping of multi-character sequences (`<!--`, `<script`, `../`, `on*=`) and chained regex HTML tag/event-handler sanitizers where nested tokens can reassemble.',
+    fix: 'Use a linear token/index-based HTML stripper or DOM sanitizer instead of chained regex tag stripping, or loop simple token removals until convergence.',
   },
   {
     id: 'js/incomplete-sanitization',
@@ -83,6 +83,17 @@ export const RULE_CATALOG: readonly RuleDefinition[] = [
     description:
       'Detects `.includes("example.com")`, `.indexOf()`, or unanchored `.startsWith()`/`.endsWith()` domain checks bypassable via `evil-example.com` or `evil.com/?example.com`.',
     fix: 'Parse with `new URL(input)` and check `url.hostname === "example.com" || url.hostname.endsWith(".example.com")`.',
+  },
+  {
+    id: 'js/path-injection',
+    name: 'Unvalidated user-controlled path passed to filesystem API',
+    pack: 'codeql',
+    severity: 'HIGH',
+    cwe: 'CWE-22',
+    cvss: '8.6',
+    description:
+      'Detects HTTP request inputs (`req.url`, `req.params`, `req.query`, `req.path`) flowing into Node.js `fs` operations without an explicit `startsWith(root + path.sep)` containment barrier.',
+    fix: 'Resolve the candidate path via `path.resolve(root, rel)` and reject any path where `!resolved.startsWith(root + path.sep)` before calling `fs.realpath`, `fs.stat`, or `fs.readFile`.',
   },
   {
     id: 'js/shell-command-injection',

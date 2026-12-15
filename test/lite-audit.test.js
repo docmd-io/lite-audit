@@ -33,10 +33,10 @@ function hasRule(findings, ruleId) {
 }
 
 describe('lite-audit : Rule Catalog & Helpers', () => {
-  it('exposes 23 built-in rules across 5 packs with CWE metadata', () => {
-    assert.equal(RULE_CATALOG.length, 23);
-    assert.equal(RULE_IDS.length, 23);
-    assert.ok(getRules({ pack: 'codeql' }).length >= 18);
+  it('exposes 24 built-in rules across 5 packs with CWE metadata', () => {
+    assert.equal(RULE_CATALOG.length, 24);
+    assert.equal(RULE_IDS.length, 24);
+    assert.ok(getRules({ pack: 'codeql' }).length >= 19);
     assert.equal(getRules({ pack: 'secrets' }).length, 1);
     assert.equal(getRules({ pack: 'privacy' }).length, 1);
     assert.equal(getRules({ pack: 'supply-chain' }).length, 2);
@@ -82,9 +82,7 @@ describe('lite-audit : CodeQL AST Rules (Vulnerable vs Remediated)', () => {
       let prev = '';
       do {
         prev = html;
-        html = html
-          .replace(/<!--[\\s\\S]*?--!?>/g, '')
-          .replace(/<script\\b[^>]*>[\\s\\S]*?<\\/script\\b[^>]*>/gi, '');
+        html = html.replace(/<!--[\\s\\S]*?--!?>/g, '');
       } while (html !== prev);
     `;
     assert.equal(auditSourceText(safe).length, 0);
@@ -275,6 +273,54 @@ describe('lite-audit : CodeQL AST Rules (Vulnerable vs Remediated)', () => {
       )
     );
     assert.equal(auditSourceText(`const jitterMs = Math.random() * 50;`).length, 0);
+  });
+
+  it('19. js/path-injection catches unguarded HTTP-derived fs paths and accepts startsWith barriers', () => {
+    const badHandler = `
+      import fs from 'node:fs/promises';
+      import path from 'node:path';
+      export async function handle(req, res) {
+        const filePath = path.join('/var/www', req.url || '/');
+        const data = await fs.readFile(filePath);
+        res.end(data);
+      }
+    `;
+    assert.ok(hasRule(auditSourceText(badHandler), 'js/path-injection'));
+
+    const safeHandler = `
+      import fs from 'node:fs/promises';
+      import path from 'node:path';
+      export async function handle(req, res) {
+        const root = '/var/www';
+        const filePath = path.resolve(root, (req.url || '/').slice(1));
+        if (!filePath.startsWith(root + path.sep)) return res.end('Forbidden');
+        const data = await fs.readFile(filePath);
+        res.end(data);
+      }
+    `;
+    assert.equal(auditSourceText(safeHandler).length, 0);
+  });
+
+  it('20. CodeQL parity: catches chained regex script/on* stripping, unanchored ReDoS, and URL path substrings', () => {
+    const chainedHtml = `
+      let prev = '';
+      do {
+        prev = out;
+        out = out
+          .replace(/<script\\b[^>]*>[\\s\\S]*?<\\/script\\b[^>]*>/gi, '')
+          .replace(/\\s+on[a-z]+\\s*=\\s*"[^"]*"/gi, '');
+      } while (out !== prev);
+    `;
+    assert.ok(hasRule(auditSourceText(chainedHtml), 'js/incomplete-multi-character-sanitization'));
+
+    const redosSpace = `const idx = rest.search(/(^|\\s+)#(?!([0-9a-fA-F]{3,8})).*/);`;
+    assert.ok(hasRule(auditSourceText(redosSpace), 'js/polynomial-redos'));
+
+    const redosEnv = `const re = /(?:^|[/\\\\])(?:\\.env(?:\\..+)?|secrets?\\.json)$/i;`;
+    assert.ok(hasRule(auditSourceText(redosEnv), 'js/polynomial-redos'));
+
+    const badUrlPath = `const ok = sitemap.includes('https://example.com/guide/');`;
+    assert.ok(hasRule(auditSourceText(badUrlPath), 'js/incomplete-url-substring-sanitization'));
   });
 });
 

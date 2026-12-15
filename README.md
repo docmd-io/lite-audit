@@ -221,16 +221,17 @@ jobs:
           sarif_file: lite-audit.sarif
 ```
 
-## Built-in Rule Reference (23 Rules)
+## Built-in Rule Reference (24 Rules)
 
 | Rule ID | Pack | Severity | CWE | Summary |
 | :--- | :--- | :--- | :--- | :--- |
 | `js/bad-tag-filter` | `codeql` | HIGH | CWE-116 | HTML comment `-->` missing `--!?>` or `<script>` filter missing `/i` or closing tag attributes |
-| `js/incomplete-multi-character-sanitization` | `codeql` | HIGH | CWE-116 | Single-pass `.replace()` tag/comment/`../` stripping outside a convergence loop |
+| `js/incomplete-multi-character-sanitization` | `codeql` | HIGH | CWE-116 | Single-pass `.replace()` tag/comment/`../` stripping or chained regex HTML `<script>`/`on*=` stripping |
 | `js/incomplete-sanitization` | `codeql` | HIGH | CWE-116 | First-match-only `.replace('<', ...)` or quote backslash escaping without `\\` escape |
 | `js/double-escaping` | `codeql` | HIGH | CWE-116 | Unescaping `&amp;` before `&lt;`/`&gt;` or escaping `&` after `<`/`>` |
 | `js/incomplete-html-attribute-sanitization` | `codeql` | MEDIUM | CWE-79 | Escaping `<`/`>` inside quoted HTML attributes without escaping quotes |
-| `js/incomplete-url-substring-sanitization` | `codeql` | HIGH | CWE-20 | Bypassable `.includes('domain.com')` or unanchored `.startsWith`/`.endsWith` URL checks |
+| `js/incomplete-url-substring-sanitization` | `codeql` | HIGH | CWE-20 | Bypassable `.includes('domain.com')` or `.includes('https://domain.com/path')` URL checks |
+| `js/path-injection` | `codeql` | HIGH | CWE-22 | HTTP-derived path passed to Node.js `fs` sinks without explicit `startsWith(root + path.sep)` barrier |
 | `js/shell-command-injection` | `codeql` | CRITICAL | CWE-78 | Dynamic strings in `exec`/`execSync` or unvalidated `shell: true` spawns |
 | `js/second-order-command-line-injection` | `codeql` | HIGH | CWE-88 | Dynamic `git` arguments without `"--"` separator or leading-hyphen rejection |
 | `js/polynomial-redos` | `codeql` | HIGH | CWE-1333 | Nested overlapping quantifiers `(a+)+` or unanchored trailing repetitions `/-+$/`, `/\/+$/` |
