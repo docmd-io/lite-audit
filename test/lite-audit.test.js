@@ -319,6 +319,15 @@ describe('lite-audit : CodeQL AST Rules (Vulnerable vs Remediated)', () => {
     const redosEnv = `const re = /(?:^|[/\\\\])(?:\\.env(?:\\..+)?|secrets?\\.json)$/i;`;
     assert.ok(hasRule(auditSourceText(redosEnv), 'js/polynomial-redos'));
 
+    const redosColor = `const ok = /(?:^|\\s)(?:#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl)\\([^)]+\\))(?:\\s|$)/.test(args);`;
+    assert.ok(hasRule(auditSourceText(redosColor), 'js/polynomial-redos'));
+
+    const redosAsym = `const ok = /(?:^|\\s)fn\\([^)]+\\)/.test(args);`;
+    assert.ok(hasRule(auditSourceText(redosAsym), 'js/polynomial-redos'));
+
+    const safeQuotes = `const ok = /(?:^|\\s)(?:"([^"]+)"|'([^']+)')/.test(args);`;
+    assert.equal(hasRule(auditSourceText(safeQuotes), 'js/polynomial-redos'), false);
+
     const badUrlPath = `const ok = sitemap.includes('https://example.com/guide/');`;
     assert.ok(hasRule(auditSourceText(badUrlPath), 'js/incomplete-url-substring-sanitization'));
   });

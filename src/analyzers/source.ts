@@ -312,6 +312,43 @@ function hasPolynomialReDoS(pattern: string): boolean {
   ) {
     return true;
   }
+  // Unanchored `(^|\s)` / `(?:^|\s)` with an asymmetric open/close negated-class quantifier
+  // (e.g. `rgb\([^)]+\)`) or trailing `(?:\s|$)` backtracks quadratically when the closing
+  // delimiter is absent on repeated matching prefixes.
+  if (/^\((?:\?:)?\^\|\\s[+*]?\)/.test(pattern)) {
+    if (
+      /\((?:\?:)?(?:\\s\|\$|\$\|\\s)\)$/.test(pattern) &&
+      /(?:\[\^[^\]]+\][+*]|\.\+|\.\*)/.test(pattern)
+    ) {
+      return true;
+    }
+    for (const [openEsc, openChar, closeChar] of [
+      ['\\(', '(', ')'],
+      ['\\[', '[', '\\]'],
+      ['\\{', '{', '}'],
+      ['<', '<', '>'],
+    ]) {
+      const marker = `${openEsc}[^`;
+      let pos = 0;
+      while ((pos = pattern.indexOf(marker, pos)) !== -1) {
+        const bodyStart = pos + marker.length;
+        let end = bodyStart;
+        while (end < pattern.length) {
+          if (pattern[end] === '\\') { end += 2; continue; }
+          if (pattern[end] === ']') break;
+          end++;
+        }
+        const quant = pattern[end + 1];
+        if (end < pattern.length && (quant === '+' || quant === '*')) {
+          const body = pattern.slice(bodyStart, end);
+          if (body.includes(closeChar) && !body.includes(openChar)) {
+            return true;
+          }
+        }
+        pos = end + 1;
+      }
+    }
+  }
   return false;
 }
 
