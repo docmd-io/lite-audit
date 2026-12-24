@@ -274,14 +274,14 @@ export const RULE_CATALOG: readonly RuleDefinition[] = [
   },
   {
     id: 'ci/workflow-security',
-    name: 'GitHub Actions expression injection, write-all, or unsafe PR checkout',
+    name: 'GitHub Actions expression injection, write-all, or untrusted checkout',
     pack: 'actions',
     severity: 'CRITICAL',
     cwe: 'CWE-78',
     cvss: '9.3',
     description:
-      'Detects untrusted `${{ github.event.* }}` fields interpolated directly into `run:` shell scripts, `permissions: write-all`, and `pull_request_target` checkouts of untrusted PR head commits.',
-    fix: 'Pass untrusted GitHub event text via `env:` variables, declare least-privilege permissions, and avoid checking out PR head refs in `pull_request_target`.',
+      'Detects untrusted `${{ github.event.* }}` / `${{ github.head_ref }}` fields interpolated directly into `run:` scripts, `permissions: write-all`, and untrusted checkouts in privileged `pull_request_target`, `workflow_run`, or `issue_comment` workflows.',
+    fix: 'Pass untrusted GitHub event text via `env:` variables, declare least-privilege permissions, and avoid checking out untrusted refs in `pull_request_target`, `workflow_run`, or `issue_comment` workflows.',
   },
 ];
 

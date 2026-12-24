@@ -1,6 +1,6 @@
 {
   "name": "lite-audit",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Ultra lightweight AST security, secret, privacy, and supply-chain scanner for JavaScript and TypeScript.",
   "type": "module",
   "bin": {

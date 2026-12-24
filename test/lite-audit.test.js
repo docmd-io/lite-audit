@@ -383,6 +383,93 @@ describe('lite-audit : Secrets, Privacy, Supply-Chain, Workflows & EJS', () => {
     const wfFindings = auditWorkflowText(badWf);
     assert.equal(wfFindings.length, 3);
     assert.ok(wfFindings.every((f) => f.ruleId === 'ci/workflow-security'));
+
+    // CodeQL actions/untrusted-checkout parity: workflow_run + untrusted head_sha/head_branch checkout
+    const badWorkflowRun = [
+      'name: Publish Binaries',
+      'on:',
+      '  workflow_run:',
+      '    workflows: ["Release"]',
+      '    types: [completed]',
+      '  workflow_dispatch:',
+      'jobs:',
+      '  plan:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - uses: actions/checkout@v7',
+      '        with:',
+      '          ref: ${{ inputs.ref || github.event.workflow_run.head_sha || github.ref }}',
+      '  build:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - name: Checkout head branch',
+      '        uses: actions/checkout@v7',
+      '        with:',
+      '          ref: >-',
+      '            ${{ github.event.workflow_run.head_branch }}',
+      '      - name: Script injection via workflow_run branch',
+      '        run: echo "branch=${{ github.event.workflow_run.head_branch }}"',
+    ].join('\n');
+    const wrFindings = auditWorkflowText(badWorkflowRun, '.github/workflows/binary-publish.yml');
+    assert.equal(wrFindings.length, 3, JSON.stringify(wrFindings, null, 2));
+    assert.equal(wrFindings[0].line, 13);
+    assert.ok(wrFindings[0].name.includes('workflow_run'));
+    assert.equal(wrFindings[1].line, 21);
+    assert.ok(wrFindings[1].name.includes('workflow_run'));
+    assert.equal(wrFindings[2].line, 23);
+
+    // CodeQL actions/untrusted-checkout parity: issue_comment checking out PR ref
+    const badIssueComment = [
+      'name: Comment Trigger',
+      'on:',
+      '  issue_comment:',
+      '    types: [created]',
+      'jobs:',
+      '  test:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - uses: actions/checkout@v7',
+      '        with:',
+      '          ref: refs/pull/${{ github.event.issue.number }}/head',
+    ].join('\n');
+    const icFindings = auditWorkflowText(badIssueComment);
+    assert.equal(icFindings.length, 1);
+    assert.ok(icFindings[0].name.includes('issue_comment'));
+
+    // Safe workflows: workflow_run checking out default branch (no untrusted ref), or release trigger
+    const safeWorkflows = [
+      'name: Safe Publish',
+      'on:',
+      '  release:',
+      '    types: [published]',
+      '  workflow_dispatch:',
+      'jobs:',
+      '  publish:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - uses: actions/checkout@v7',
+      '      - name: Mention workflow_run in prose only',
+      '        if: ${{ github.event.workflow_run.head_branch == \'main\' }}',
+      '        env:',
+      '          PR_TITLE: ${{ github.event.pull_request.title }}',
+      '        run: echo "$PR_TITLE"',
+    ].join('\n');
+    assert.equal(auditWorkflowText(safeWorkflows).length, 0);
+
+    const safeWorkflowRunDefaultCheckout = [
+      'name: Safe Followup',
+      'on:',
+      '  workflow_run:',
+      '    workflows: ["CI"]',
+      '    types: [completed]',
+      'jobs:',
+      '  notify:',
+      '    runs-on: ubuntu-latest',
+      '    steps:',
+      '      - uses: actions/checkout@v7',
+      '      - run: echo "Checked out trusted default branch only"',
+    ].join('\n');
+    assert.equal(auditWorkflowText(safeWorkflowRunDefaultCheckout).length, 0);
   });
 
   it('extracts and analyzes JavaScript inside .ejs templates with exact line numbers', () => {
