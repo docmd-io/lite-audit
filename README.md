@@ -3,7 +3,7 @@
   <h1>lite-audit</h1>
 
   <p>
-    <b>Lightweight AST and polyglot security, secret, privacy, and supply-chain scanner.</b><br/>
+    <b>Zero-dependency AST and polyglot security, secret, privacy, and supply-chain scanner.</b><br/>
     Audits JS/TS, inline HTML scripts, Rust, Python, Shell, git diffs, pull requests, and CI workflows locally in milliseconds.
   </p>
 

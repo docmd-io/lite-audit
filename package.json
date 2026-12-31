@@ -20,14 +20,13 @@
     }
   },
   "scripts": {
-    "build": "tsc",
+    "build": "node scripts/build.mjs",
     "test": "npm run build >/dev/null && node --test"
   },
-  "dependencies": {
-    "@babel/parser": "^8.1.7"
-  },
   "devDependencies": {
+    "@babel/parser": "^8.1.7",
     "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   },
   "keywords": [
