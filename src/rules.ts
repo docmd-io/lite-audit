@@ -74,6 +74,17 @@ export const RULE_CATALOG: readonly RuleDefinition[] = [
     fix: 'Escape `"` (`&quot;`) and `\'` (`&#39;`) in addition to `&`, `<`, and `>` when interpolating values into HTML attributes.',
   },
   {
+    id: 'js/incomplete-url-scheme-check',
+    name: 'Incomplete URL scheme check omits data: or vbscript:',
+    pack: 'codeql',
+    severity: 'HIGH',
+    cwe: 'CWE-79',
+    cvss: '7.5',
+    description:
+      'Detects denylist checks against `javascript:` (via `.startsWith()`, `===`, or regex) that fail to also block `data:` and `vbscript:` schemes.',
+    fix: 'Validate URLs against an explicit scheme allowlist (e.g. `/^(https?:|mailto:|\\/|#)/i`) instead of denylisting `javascript:`.',
+  },
+  {
     id: 'js/incomplete-url-substring-sanitization',
     name: 'Bypassable URL or hostname substring check',
     pack: 'codeql',
@@ -282,6 +293,72 @@ export const RULE_CATALOG: readonly RuleDefinition[] = [
     description:
       'Detects untrusted `${{ github.event.* }}` / `${{ github.head_ref }}` fields interpolated directly into `run:` scripts, `permissions: write-all`, and untrusted checkouts in privileged `pull_request_target`, `workflow_run`, or `issue_comment` workflows.',
     fix: 'Pass untrusted GitHub event text via `env:` variables, declare least-privilege permissions, and avoid checking out untrusted refs in `pull_request_target`, `workflow_run`, or `issue_comment` workflows.',
+  },
+  {
+    id: 'rust/cleartext-logging',
+    name: 'Sensitive value written to stdout/stderr or logger in Rust',
+    pack: 'codeql',
+    severity: 'HIGH',
+    cwe: 'CWE-532',
+    cvss: '7.5',
+    description:
+      'Detects `println!`, `eprintln!`, `log::*`, or `tracing::*` statements logging credentials, tokens, secrets, or user identifiers in cleartext.',
+    fix: 'Omit sensitive values from log output or redact them before formatting.',
+  },
+  {
+    id: 'rust/cleartext-transmission',
+    name: 'Plaintext HTTP request to non-loopback endpoint in Rust',
+    pack: 'codeql',
+    severity: 'HIGH',
+    cwe: 'CWE-319',
+    cvss: '7.4',
+    description:
+      'Detects `http://` URLs targeting non-loopback hosts passed to Rust HTTP clients (`reqwest`, `ureq`, `hyper`).',
+    fix: 'Use `https://` for all remote network requests.',
+  },
+  {
+    id: 'rust/shell-command-injection',
+    name: 'Dynamic formatted string passed to shell Command::new() in Rust',
+    pack: 'codeql',
+    severity: 'CRITICAL',
+    cwe: 'CWE-78',
+    cvss: '9.8',
+    description:
+      'Detects `Command::new("sh"|"bash"|"zsh"|"cmd")` invoked with `-c`/`/C` and a `format!()` command string, enabling shell command injection.',
+    fix: 'Invoke the target executable directly via `Command::new(program).args([...])` without a shell wrapper, or pass dynamic values via environment variables.',
+  },
+  {
+    id: 'py/code-injection',
+    name: 'Dynamic Python code evaluation or unsafe deserialisation',
+    pack: 'codeql',
+    severity: 'CRITICAL',
+    cwe: 'CWE-94',
+    cvss: '9.8',
+    description:
+      'Detects dynamic `eval()`, `exec()`, `pickle.load()`/`loads()`, and `yaml.load()` without `SafeLoader` in Python source files.',
+    fix: 'Use `ast.literal_eval()`, `json.loads()`, or `yaml.safe_load()` instead of arbitrary code evaluation or unsafe deserialisation.',
+  },
+  {
+    id: 'py/shell-command-injection',
+    name: 'Dynamic shell command execution in Python',
+    pack: 'codeql',
+    severity: 'CRITICAL',
+    cwe: 'CWE-78',
+    cvss: '9.8',
+    description:
+      'Detects dynamic `os.system()` calls and `subprocess.*(..., shell=True)` invocations with non-static commands in Python.',
+    fix: 'Pass an argument list to `subprocess.run([...], shell=False)` instead of invoking a shell string.',
+  },
+  {
+    id: 'sh/remote-code-pipe',
+    name: 'Remote script downloaded and piped directly to a shell interpreter',
+    pack: 'codeql',
+    severity: 'HIGH',
+    cwe: 'CWE-494',
+    cvss: '8.6',
+    description:
+      'Detects `curl ... | sh`/`bash` or `wget ... | sh`/`bash` pipelines that execute unverified remote code directly.',
+    fix: 'Download the script to a temporary file, verify its SHA-256 checksum or signature, and then execute it.',
   },
 ];
 

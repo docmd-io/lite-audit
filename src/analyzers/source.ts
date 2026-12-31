@@ -24,7 +24,9 @@ export const AST_EXTENSIONS = new Set([
   '.cjs',
 ]);
 
-export const SOURCE_EXTENSIONS = new Set([...AST_EXTENSIONS, '.ejs']);
+export const HTML_SCRIPT_EXTENSIONS = new Set(['.html', '.htm', '.svelte', '.vue']);
+
+export const SOURCE_EXTENSIONS = new Set([...AST_EXTENSIONS, '.ejs', ...HTML_SCRIPT_EXTENSIONS]);
 
 const SKIP_AST_KEYS = new Set([
   'loc',
@@ -42,7 +44,7 @@ const SKIP_AST_KEYS = new Set([
 export function hasInlineIgnore(lines: string[], lineNumber: number, ruleId?: string): boolean {
   const checkLine = (raw: string | undefined): boolean => {
     if (!raw) return false;
-    const m = raw.match(/(?:\/\/|\/\*+|#|<%#)\s*(?:lite-audit-ignore|audit-ignore|codeql-ignore|lgtm)(?:\[([^\]]+)\]|(?:\s+([a-z0-9/_., -]+))?)/i);
+    const m = raw.match(/(?:\/\/|\/\*+|#|<%#|<!--)\s*(?:lite-audit-ignore|audit-ignore|codeql-ignore|lgtm)(?:\[([^\]]+)\]|(?:\s+([a-z0-9/_., -]+))?)/i);
     if (!m) {
       return raw.includes('eslint-disable-line') || raw.includes('eslint-disable-next-line');
     }
@@ -124,6 +126,113 @@ export function extractEjsScriptPreservingLines(ejsContent: string): string {
     }
 
     i = tagEnd + 2;
+  }
+
+  return out;
+}
+
+/**
+ * Extract inline JavaScript/TypeScript `<script>` blocks from `.html`, `.htm`, `.svelte`,
+ * and `.vue` files while preserving exact 1:1 original line numbers.
+ */
+export function extractHtmlScriptPreservingLines(htmlContent: string): string {
+  let out = '';
+  let i = 0;
+  const len = htmlContent.length;
+  const lower = htmlContent.toLowerCase();
+
+  const pushSpacesPreservingNewlines = (segment: string) => {
+    for (let k = 0; k < segment.length; k++) {
+      out += segment[k] === '\n' ? '\n' : ' ';
+    }
+  };
+
+  while (i < len) {
+    const open = lower.indexOf('<script', i);
+    if (open === -1) {
+      pushSpacesPreservingNewlines(htmlContent.slice(i));
+      break;
+    }
+
+    const nextCh = lower[open + 7] || '';
+    if (nextCh !== '>' && nextCh !== ' ' && nextCh !== '\t' && nextCh !== '\n' && nextCh !== '\r' && nextCh !== '/') {
+      pushSpacesPreservingNewlines(htmlContent.slice(i, open + 7));
+      i = open + 7;
+      continue;
+    }
+
+    pushSpacesPreservingNewlines(htmlContent.slice(i, open));
+
+    const openTagEnd = htmlContent.indexOf('>', open + 7);
+    if (openTagEnd === -1) {
+      pushSpacesPreservingNewlines(htmlContent.slice(open));
+      break;
+    }
+
+    const openTagRaw = htmlContent.slice(open, openTagEnd + 1);
+    const openTagLower = openTagRaw.toLowerCase();
+    const isSelfClosing = openTagRaw.endsWith('/>');
+    pushSpacesPreservingNewlines(openTagRaw);
+
+    if (isSelfClosing) {
+      i = openTagEnd + 1;
+      continue;
+    }
+
+    // Locate matching closing `</script...>`
+    let closeStart = lower.indexOf('</script', openTagEnd + 1);
+    while (closeStart !== -1) {
+      const afterClose = lower[closeStart + 8] || '';
+      if (
+        afterClose === '>' ||
+        afterClose === ' ' ||
+        afterClose === '\t' ||
+        afterClose === '\n' ||
+        afterClose === '\r'
+      ) {
+        break;
+      }
+      closeStart = lower.indexOf('</script', closeStart + 8);
+    }
+
+    if (closeStart === -1) {
+      pushSpacesPreservingNewlines(htmlContent.slice(openTagEnd + 1));
+      break;
+    }
+
+    const closeTagEnd = htmlContent.indexOf('>', closeStart + 8);
+    const endPos = closeTagEnd === -1 ? len : closeTagEnd + 1;
+
+    const hasExternalSrc = /\bsrc\s*=/.test(openTagLower);
+    const typeMatch = openTagLower.match(/\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/);
+    const scriptType = (typeMatch?.[1] || typeMatch?.[2] || typeMatch?.[3] || '').trim();
+    const isJsScript =
+      !hasExternalSrc &&
+      (!scriptType ||
+        scriptType === 'module' ||
+        scriptType === 'text/javascript' ||
+        scriptType === 'application/javascript' ||
+        scriptType === 'text/ecmascript' ||
+        scriptType === 'text/typescript' ||
+        scriptType === 'ts');
+
+    const body = htmlContent.slice(openTagEnd + 1, closeStart);
+    if (isJsScript) {
+      out += body;
+      const closeTagRaw = htmlContent.slice(closeStart, endPos);
+      // Place `;` at the start of the closing tag slot so adjacent `<script>` blocks stay valid JS
+      if (closeTagRaw.length > 0 && closeTagRaw[0] !== '\n') {
+        out += ';';
+        pushSpacesPreservingNewlines(closeTagRaw.slice(1));
+      } else {
+        pushSpacesPreservingNewlines(closeTagRaw);
+      }
+    } else {
+      pushSpacesPreservingNewlines(body);
+      pushSpacesPreservingNewlines(htmlContent.slice(closeStart, endPos));
+    }
+
+    i = endPos;
   }
 
   return out;
@@ -361,11 +470,88 @@ function getCalleeFunctionName(callee: any): string {
   return '';
 }
 
+function isSafeFunctionBody(
+  fnNode: any,
+  source: string,
+  constStrings: Map<string, string>,
+  safeHtmlConsts: Set<string>,
+  safeHtmlHelpers: Set<string>,
+  opts: NormalizedAuditOptions
+): boolean {
+  if (!fnNode?.body) return false;
+  if (fnNode.body.type !== 'BlockStatement') {
+    return isSafeHtmlExpression(
+      fnNode.body,
+      source,
+      constStrings,
+      safeHtmlConsts,
+      safeHtmlHelpers,
+      opts
+    );
+  }
+  const localSafeConsts = new Set<string>(safeHtmlConsts);
+  let sawReturn = false;
+  let allReturnsSafe = true;
+
+  const visitStmt = (n: any) => {
+    if (!allReturnsSafe || !n || typeof n !== 'object') return;
+    if (Array.isArray(n)) {
+      for (const item of n) visitStmt(item);
+      return;
+    }
+    if (typeof n.type !== 'string') return;
+    // Do not descend into nested functions
+    if (n !== fnNode && isFunctionNode(n)) return;
+    if (n.type === 'VariableDeclarator' && n.id?.type === 'Identifier' && n.init) {
+      if (
+        isSafeHtmlExpression(n.init, source, constStrings, localSafeConsts, safeHtmlHelpers, opts)
+      ) {
+        localSafeConsts.add(n.id.name);
+      }
+    }
+    if (n.type === 'ReturnStatement') {
+      sawReturn = true;
+      if (
+        n.argument &&
+        !isSafeHtmlExpression(
+          n.argument,
+          source,
+          constStrings,
+          localSafeConsts,
+          safeHtmlHelpers,
+          opts
+        )
+      ) {
+        allReturnsSafe = false;
+      }
+      return;
+    }
+    for (const key of Object.keys(n)) {
+      if (SKIP_AST_KEYS.has(key)) continue;
+      const child = n[key];
+      if (child && typeof child === 'object') visitStmt(child);
+    }
+  };
+  visitStmt(fnNode.body);
+  return sawReturn && allReturnsSafe;
+}
+
+const SAFE_PRIMITIVE_METHODS = new Set([
+  'toLocaleDateString',
+  'toLocaleTimeString',
+  'toLocaleString',
+  'toISOString',
+  'toDateString',
+  'toTimeString',
+  'toFixed',
+]);
+
 function isSafeHtmlExpression(
   expr: any,
   source: string,
   constStrings: Map<string, string>,
   safeHtmlConsts: Set<string>,
+  safeHtmlHelpers: Set<string>,
   opts: NormalizedAuditOptions
 ): boolean {
   if (!expr) return true;
@@ -384,20 +570,54 @@ function isSafeHtmlExpression(
     if (txt.includes('parsed.body') || txt.includes('newArticleRail')) return true;
   }
 
-  // `[...].join('')` where every element is safe
+  // Numeric `.length` or `Math.*` results are safe primitives
+  if (isMemberDot(expr, 'length')) return true;
+
+  // `[...].join('')`, `safeArr.join('')`, or `arr.map((x) => safeHtml).join('')`
   if (
     expr.type === 'CallExpression' &&
-    isMemberDot(expr.callee, 'join') &&
-    expr.callee.object?.type === 'ArrayExpression'
+    isMemberDot(expr.callee, 'join')
   ) {
-    return expr.callee.object.elements.every((el: any) =>
-      isSafeHtmlExpression(el, source, constStrings, safeHtmlConsts, opts)
-    );
+    const receiver = expr.callee.object;
+    if (receiver?.type === 'Identifier' && safeHtmlConsts.has(receiver.name)) {
+      return true;
+    }
+    if (receiver?.type === 'ArrayExpression') {
+      return receiver.elements.every((el: any) =>
+        isSafeHtmlExpression(el, source, constStrings, safeHtmlConsts, safeHtmlHelpers, opts)
+      );
+    }
+    if (
+      receiver?.type === 'CallExpression' &&
+      isMemberDot(receiver.callee, 'map') &&
+      receiver.arguments?.length >= 1
+    ) {
+      const cb = receiver.arguments[0];
+      if (cb?.type === 'Identifier' && safeHtmlHelpers.has(cb.name)) {
+        return true;
+      }
+      if (cb?.type === 'ArrowFunctionExpression' || cb?.type === 'FunctionExpression') {
+        return isSafeFunctionBody(cb, source, constStrings, safeHtmlConsts, safeHtmlHelpers, opts);
+      }
+    }
   }
 
   if (expr.type === 'CallExpression' || expr.type === 'OptionalCallExpression') {
     const fnName = getCalleeFunctionName(expr.callee);
-    if (opts.safeHtmlHelpers.has(fnName)) return true;
+    if (safeHtmlHelpers.has(fnName)) return true;
+    if (isMemberDot(expr.callee) && SAFE_PRIMITIVE_METHODS.has(expr.callee.property.name)) {
+      return true;
+    }
+    // `URL.createObjectURL(...)` produces an opaque `blob:` URI
+    if (isMemberDot(expr.callee, 'createObjectURL')) return true;
+    // `Math.round(...)` / `Math.floor(...)` / `Number.isFinite(...)` etc.
+    if (
+      isMemberDot(expr.callee) &&
+      expr.callee.object?.type === 'Identifier' &&
+      expr.callee.object.name === 'Math'
+    ) {
+      return true;
+    }
     if (
       isMemberDot(expr.callee, 'replace') &&
       nodeText(expr.callee.object, source).endsWith('.innerHTML')
@@ -408,21 +628,28 @@ function isSafeHtmlExpression(
 
   if (expr.type === 'ConditionalExpression') {
     return (
-      isSafeHtmlExpression(expr.consequent, source, constStrings, safeHtmlConsts, opts) &&
-      isSafeHtmlExpression(expr.alternate, source, constStrings, safeHtmlConsts, opts)
+      isSafeHtmlExpression(expr.consequent, source, constStrings, safeHtmlConsts, safeHtmlHelpers, opts) &&
+      isSafeHtmlExpression(expr.alternate, source, constStrings, safeHtmlConsts, safeHtmlHelpers, opts)
+    );
+  }
+
+  if (expr.type === 'LogicalExpression') {
+    return (
+      isSafeHtmlExpression(expr.left, source, constStrings, safeHtmlConsts, safeHtmlHelpers, opts) &&
+      isSafeHtmlExpression(expr.right, source, constStrings, safeHtmlConsts, safeHtmlHelpers, opts)
     );
   }
 
   if (expr.type === 'BinaryExpression' && expr.operator === '+') {
     return (
-      isSafeHtmlExpression(expr.left, source, constStrings, safeHtmlConsts, opts) &&
-      isSafeHtmlExpression(expr.right, source, constStrings, safeHtmlConsts, opts)
+      isSafeHtmlExpression(expr.left, source, constStrings, safeHtmlConsts, safeHtmlHelpers, opts) &&
+      isSafeHtmlExpression(expr.right, source, constStrings, safeHtmlConsts, safeHtmlHelpers, opts)
     );
   }
 
   if (expr.type === 'TemplateLiteral') {
     return expr.expressions.every((sub: any) =>
-      isSafeHtmlExpression(sub, source, constStrings, safeHtmlConsts, opts)
+      isSafeHtmlExpression(sub, source, constStrings, safeHtmlConsts, safeHtmlHelpers, opts)
     );
   }
 
@@ -682,15 +909,22 @@ export function auditSourceText(
   }
 
   // ── 2. Babel/ESTree AST CodeQL Analysis ─────────────────────────────────
+  const isHtmlTemplate = HTML_SCRIPT_EXTENSIONS.has(ext) && opts.allowTemplates;
   const shouldParseAst =
-    AST_EXTENSIONS.has(ext) || (ext === '.ejs' && opts.allowTemplates);
+    AST_EXTENSIONS.has(ext) || (ext === '.ejs' && opts.allowTemplates) || isHtmlTemplate;
 
   const parseText =
     ext === '.ejs' && opts.allowTemplates
       ? extractEjsScriptPreservingLines(content)
-      : content;
+      : isHtmlTemplate
+        ? extractHtmlScriptPreservingLines(content)
+        : content;
 
-  const ast = shouldParseAst ? parseToAst(parseText, ext === '.ejs' ? '.js' : ext) : null;
+  const htmlUsesTs =
+    isHtmlTemplate && /<script\b[^>]*\blang\s*=\s*["'](?:ts|typescript)["']/i.test(content);
+  const parseExt =
+    ext === '.ejs' ? '.js' : isHtmlTemplate ? (htmlUsesTs ? '.ts' : '.js') : ext;
+  const ast = shouldParseAst ? parseToAst(parseText, parseExt) : null;
 
   if (!ast) {
     if (opts.customRules.length > 0) {
@@ -706,10 +940,59 @@ export function auditSourceText(
   const fsNamespaces = new Set<string>();
   const constStrings = new Map<string, string>();
   const safeHtmlConsts = new Set<string>();
+  const safeArrayCandidates = new Map<string, boolean>();
+  const localFnDecls: Array<{ name: string; node: any }> = [];
+  const templateVars = new Set<string>();
+  const effectiveSafeHtmlHelpers = new Set<string>(opts.safeHtmlHelpers);
+  const incompleteHtmlEscapers = new Map<
+    string,
+    { missesDoubleQuote: boolean; missesSingleQuote: boolean }
+  >();
   const allNodes: any[] = [];
+
+  const inspectHtmlHelperFn = (fnName: string, fnNode: any) => {
+    if (!fnName || !fnNode) return;
+    localFnDecls.push({ name: fnName, node: fnNode });
+    const bodyTxt = nodeText(fnNode, parseText);
+
+    // 1. Detect local HTML sanitiser/renderer wrappers (e.g. `renderMarkdown` calling `sanitizeHtml`,
+    //    or `md` using an inert `<template>` element that strips `<script>` and `on*` attributes).
+    const usesInertTemplateSanitizer =
+      /createElement\(\s*['"]template['"]\s*\)/.test(bodyTxt) &&
+      /removeAttribute\(/.test(bodyTxt) &&
+      /\.remove\(\)/.test(bodyTxt);
+    const delegatesToSafeSanitizer =
+      /\b(?:sanitizeHtml|sanitize|DOMPurify\.sanitize)\s*\(/.test(bodyTxt);
+    if (usesInertTemplateSanitizer || delegatesToSafeSanitizer) {
+      effectiveSafeHtmlHelpers.add(fnName);
+    }
+
+    // 2. Detect incomplete HTML escapers that omit `"` or `'`
+    const isDomTextContentEscaper =
+      bodyTxt.includes('createElement') &&
+      bodyTxt.includes('.textContent') &&
+      bodyTxt.includes('.innerHTML');
+    const isReplaceHtmlEscaper =
+      bodyTxt.includes('.replace') &&
+      (bodyTxt.includes('&lt;') || bodyTxt.includes('&gt;'));
+    if (!isDomTextContentEscaper && !isReplaceHtmlEscaper) return;
+
+    const escapesDouble = /(?:&quot;|&#34;|&#x22;)/i.test(bodyTxt);
+    const escapesSingle = /(?:&#39;|&#x27;|&apos;)/i.test(bodyTxt);
+    if (!escapesDouble || !escapesSingle) {
+      incompleteHtmlEscapers.set(fnName, {
+        missesDoubleQuote: !escapesDouble,
+        missesSingleQuote: !escapesSingle,
+      });
+    }
+  };
 
   walkAst(ast, parents, (node) => {
     allNodes.push(node);
+
+    if (node.type === 'FunctionDeclaration' && node.id?.type === 'Identifier') {
+      inspectHtmlHelperFn(node.id.name, node);
+    }
 
     // Track ESM `import ... from 'node:child_process'`
     if (node.type === 'ImportDeclaration' && typeof node.source?.value === 'string') {
@@ -740,8 +1023,22 @@ export function auditSourceText(
       }
     }
 
-    // Track `const` strings, provably-escaped HTML consts, and CJS `require('child_process')`
+    // Track `const` strings, provably-escaped HTML consts, inert `<template>` vars, and CJS `require('child_process')`
     if (node.type === 'VariableDeclarator' && node.init) {
+      if (
+        node.id?.type === 'Identifier' &&
+        (node.init.type === 'ArrowFunctionExpression' || node.init.type === 'FunctionExpression')
+      ) {
+        inspectHtmlHelperFn(node.id.name, node.init);
+      }
+      if (
+        node.id?.type === 'Identifier' &&
+        node.init.type === 'CallExpression' &&
+        isMemberDot(node.init.callee, 'createElement') &&
+        getStaticStringValue(node.init.arguments?.[0])?.toLowerCase() === 'template'
+      ) {
+        templateVars.add(node.id.name);
+      }
       const parentDecl = parents.get(node);
       const isConst = parentDecl?.type === 'VariableDeclaration' && parentDecl.kind === 'const';
 
@@ -750,12 +1047,22 @@ export function auditSourceText(
         if (strVal !== null) {
           constStrings.set(node.id.name, strVal);
         }
+        if (node.init.type === 'ArrayExpression' && node.init.elements.length === 0) {
+          safeArrayCandidates.set(node.id.name, true);
+        }
         const initTxt = nodeText(node.init, parseText);
         if (
-          isSafeHtmlExpression(node.init, parseText, constStrings, safeHtmlConsts, opts) ||
+          isSafeHtmlExpression(
+            node.init,
+            parseText,
+            constStrings,
+            safeHtmlConsts,
+            effectiveSafeHtmlHelpers,
+            opts
+          ) ||
           (/\.map\(/.test(initTxt) &&
             /\.join\(\s*['"`]{2}\s*\)/.test(initTxt) &&
-            Array.from(opts.safeHtmlHelpers).some((h) => initTxt.includes(`${h}(`)))
+            Array.from(effectiveSafeHtmlHelpers).some((h) => initTxt.includes(`${h}(`)))
         ) {
           safeHtmlConsts.add(node.id.name);
         }
@@ -819,6 +1126,71 @@ export function auditSourceText(
       }
     }
   });
+
+  // Resolve local safe HTML helper functions (e.g. `renderItem`, `scopeLabel`) and safe `const arr = []` buffers
+  for (let pass = 0; pass < 2; pass++) {
+    for (const { name, node: fnNode } of localFnDecls) {
+      if (effectiveSafeHtmlHelpers.has(name)) continue;
+      if (
+        isSafeFunctionBody(
+          fnNode,
+          parseText,
+          constStrings,
+          safeHtmlConsts,
+          effectiveSafeHtmlHelpers,
+          opts
+        )
+      ) {
+        effectiveSafeHtmlHelpers.add(name);
+      }
+    }
+    for (const node of allNodes) {
+      if (node.type === 'VariableDeclarator' && node.id?.type === 'Identifier' && node.init) {
+        const parentDecl = parents.get(node);
+        if (
+          parentDecl?.type === 'VariableDeclaration' &&
+          parentDecl.kind === 'const' &&
+          !safeHtmlConsts.has(node.id.name) &&
+          isSafeHtmlExpression(
+            node.init,
+            parseText,
+            constStrings,
+            safeHtmlConsts,
+            effectiveSafeHtmlHelpers,
+            opts
+          )
+        ) {
+          safeHtmlConsts.add(node.id.name);
+        }
+      }
+    }
+  }
+
+  for (const node of allNodes) {
+    if (
+      node.type === 'CallExpression' &&
+      isMemberDot(node.callee, 'push') &&
+      node.callee.object?.type === 'Identifier' &&
+      safeArrayCandidates.has(node.callee.object.name)
+    ) {
+      const allArgsSafe = (node.arguments || []).every((arg: any) =>
+        isSafeHtmlExpression(
+          arg,
+          parseText,
+          constStrings,
+          safeHtmlConsts,
+          effectiveSafeHtmlHelpers,
+          opts
+        )
+      );
+      if (!allArgsSafe) {
+        safeArrayCandidates.set(node.callee.object.name, false);
+      }
+    }
+  }
+  for (const [arrName, isSafe] of safeArrayCandidates.entries()) {
+    if (isSafe) safeHtmlConsts.add(arrName);
+  }
 
   const resolveChildProcessCall = (callNode: any): string | null => {
     const callee = callNode.callee;
@@ -1043,6 +1415,35 @@ export function auditSourceText(
         if (hasPolynomialReDoS(pattern)) {
           pushFinding('js/polynomial-redos', lineNum, undefined, undefined, colNum);
         }
+
+        // `js/incomplete-url-scheme-check`: regex checking `javascript:` without `data:` and `vbscript:`
+        // lite-audit-ignore js/incomplete-url-scheme-check
+        if (
+          /(?:^|\^|\\s\*|\\b)javascript:/i.test(pattern) &&
+          !pattern.toLowerCase().includes('data:') &&
+          !pattern.toLowerCase().includes('vbscript:')
+        ) {
+          const fnText = (getEnclosingFunctionsText(node, parents, parseText) || parseText).toLowerCase();
+          if (!fnText.includes('data:') || !fnText.includes('vbscript:')) {
+            pushFinding('js/incomplete-url-scheme-check', lineNum, undefined, undefined, colNum);
+          }
+        }
+      }
+    }
+
+    // 1b. Binary comparison against `'javascript:'` without checking `data:` and `vbscript:`
+    if (
+      node.type === 'BinaryExpression' &&
+      (node.operator === '===' || node.operator === '!==' || node.operator === '==' || node.operator === '!=')
+    ) {
+      const leftStr = getStaticStringValue(node.left)?.toLowerCase();
+      const rightStr = getStaticStringValue(node.right)?.toLowerCase();
+      // lite-audit-ignore js/incomplete-url-scheme-check
+      if (leftStr === 'javascript:' || rightStr === 'javascript:') {
+        const fnText = (getEnclosingFunctionsText(node, parents, parseText) || parseText).toLowerCase();
+        if (!fnText.includes('data:') || !fnText.includes('vbscript:')) {
+          pushFinding('js/incomplete-url-scheme-check', lineNum, undefined, undefined, colNum);
+        }
       }
     }
 
@@ -1071,12 +1472,26 @@ export function auditSourceText(
         const sglAttr = /\s[a-zA-Z0-9_:-]+\s*=\s*'[^']*$/.test(prevText);
         if (dblAttr || sglAttr) {
           const exprText = nodeText(expr, parseText);
-          if (
+          const isInlineIncomplete =
             exprText.includes('.replace(') &&
             (exprText.includes('&lt;') || exprText.includes('&gt;')) &&
             ((dblAttr && !exprText.includes('&quot;') && !exprText.includes('\\"')) ||
-              (sglAttr && !exprText.includes('&#39;') && !exprText.includes('&#x27;')))
-          ) {
+              (sglAttr && !exprText.includes('&#39;') && !exprText.includes('&#x27;')));
+
+          let isIncompleteHelperCall = false;
+          if (expr.type === 'CallExpression' || expr.type === 'OptionalCallExpression') {
+            const calleeName = getCalleeFunctionName(expr.callee);
+            const helperInfo = incompleteHtmlEscapers.get(calleeName);
+            if (
+              helperInfo &&
+              ((dblAttr && helperInfo.missesDoubleQuote) ||
+                (sglAttr && helperInfo.missesSingleQuote))
+            ) {
+              isIncompleteHelperCall = true;
+            }
+          }
+
+          if (isInlineIncomplete || isIncompleteHelperCall) {
             pushFinding(
               'js/incomplete-html-attribute-sanitization',
               lineOf(expr),
@@ -1095,15 +1510,26 @@ export function auditSourceText(
       (node.operator === '=' || node.operator === '+=')
     ) {
       if (isMemberDot(node.left, 'innerHTML') || isMemberDot(node.left, 'outerHTML')) {
-        const rhs = node.right;
-        if (containsExceptionText(rhs, opts.safeHtmlHelpers)) {
-          pushFinding('js/xss-through-exception', lineNum, undefined, undefined, colNum);
-        } else if (containsDomSource(rhs, opts.safeHtmlHelpers)) {
-          pushFinding('js/xss-through-dom', lineNum, undefined, undefined, colNum);
-        } else if (
-          !isSafeHtmlExpression(rhs, parseText, constStrings, safeHtmlConsts, opts)
-        ) {
-          pushFinding('js/xss-dom-sink', lineNum, undefined, undefined, colNum);
+        const isInertTemplate =
+          node.left.object?.type === 'Identifier' && templateVars.has(node.left.object.name);
+        if (!isInertTemplate) {
+          const rhs = node.right;
+          if (containsExceptionText(rhs, effectiveSafeHtmlHelpers)) {
+            pushFinding('js/xss-through-exception', lineNum, undefined, undefined, colNum);
+          } else if (containsDomSource(rhs, effectiveSafeHtmlHelpers)) {
+            pushFinding('js/xss-through-dom', lineNum, undefined, undefined, colNum);
+          } else if (
+            !isSafeHtmlExpression(
+              rhs,
+              parseText,
+              constStrings,
+              safeHtmlConsts,
+              effectiveSafeHtmlHelpers,
+              opts
+            )
+          ) {
+            pushFinding('js/xss-dom-sink', lineNum, undefined, undefined, colNum);
+          }
         }
       }
 
@@ -1212,10 +1638,17 @@ export function auditSourceText(
       }
       if (isMemberDot(callee, 'insertAdjacentHTML') && node.arguments?.length >= 2) {
         const htmlArg = node.arguments[1];
-        if (containsDomSource(htmlArg, opts.safeHtmlHelpers)) {
+        if (containsDomSource(htmlArg, effectiveSafeHtmlHelpers)) {
           pushFinding('js/xss-through-dom', lineNum, undefined, undefined, colNum);
         } else if (
-          !isSafeHtmlExpression(htmlArg, parseText, constStrings, safeHtmlConsts, opts)
+          !isSafeHtmlExpression(
+            htmlArg,
+            parseText,
+            constStrings,
+            safeHtmlConsts,
+            effectiveSafeHtmlHelpers,
+            opts
+          )
         ) {
           pushFinding('js/xss-dom-sink', lineNum, undefined, undefined, colNum);
         }
@@ -1470,6 +1903,7 @@ export function auditSourceText(
             strTok === '-->' ||
             strTok.toLowerCase() === '<script' ||
             strTok.toLowerCase() === '</script>' ||
+            // lite-audit-ignore js/incomplete-url-scheme-check
             strTok.toLowerCase() === 'javascript:'
           ) {
             pushFinding(
@@ -1539,6 +1973,21 @@ export function auditSourceText(
       ) {
         const val = getStaticStringValue(node.arguments[0]);
         if (val !== null) {
+          // Check `js/incomplete-url-scheme-check` (`.startsWith('javascript:')` without `data:` & `vbscript:`)
+          // lite-audit-ignore js/incomplete-url-scheme-check
+          if (val.toLowerCase() === 'javascript:') {
+            const fnText = (getEnclosingFunctionsText(node, parents, parseText) || parseText).toLowerCase();
+            if (!fnText.includes('data:') || !fnText.includes('vbscript:')) {
+              pushFinding(
+                'js/incomplete-url-scheme-check',
+                lineNum,
+                `URL scheme denylist .${callee.property.name}("javascript:") omits data: or vbscript:`,
+                undefined,
+                colNum
+              );
+            }
+          }
+
           const receiverText = nodeText(callee.object, parseText);
           // Skip exact array-membership lookups like `hrefs.includes('https://example.com/page')`
           const isPluralCollectionIncludes =

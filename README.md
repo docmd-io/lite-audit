@@ -3,8 +3,8 @@
   <h1>lite-audit</h1>
 
   <p>
-    <b>Lightweight AST security, secret, privacy, and supply-chain scanner for JavaScript and TypeScript.</b><br/>
-    Audits first-party source code, templates, git diffs, pull requests, and CI workflows locally in milliseconds.
+    <b>Lightweight AST and polyglot security, secret, privacy, and supply-chain scanner.</b><br/>
+    Audits JS/TS, inline HTML scripts, Rust, Python, Shell, git diffs, pull requests, and CI workflows locally in milliseconds.
   </p>
 
   <p>
@@ -53,10 +53,11 @@ npx lite-audit --sarif > results.sarif
 
 ## Capabilities
 
-* **AST vulnerability detection:** Parses JS, TS, JSX, and EJS into ASTs to catch CWE-mapped XSS, injection, sanitisation, prototype pollution, ReDoS, and open-redirect issues locally.
-* **Secrets, privacy, and supply chain:** Detects leaked API tokens, unauthorised telemetry beacons, risky lifecycle install scripts, and unsafe GitHub Actions workflow expressions.
+* **AST vulnerability detection:** Parses JS, TS, JSX, EJS, and inline HTML/Svelte/Vue `<script>` blocks into ASTs to catch CWE-mapped XSS, injection, sanitisation, URL scheme, prototype pollution, ReDoS, and open-redirect issues locally.
+* **Zero-dependency polyglot checks:** Scans Rust, Python, Go, Swift, Shell, Ruby, PHP, and Java for leaked credentials plus high-signal CodeQL-aligned cleartext logging, HTTP transmission, shell injection, and remote-pipe flaws without heavy language toolchains.
+* **Secrets, privacy, and supply chain:** Detects leaked API tokens, unauthorised telemetry beacons, risky lifecycle install scripts, and unsafe GitHub Actions workflow expressions, while automatically skipping minified and vendored bundles.
 * **Diff and remote PR auditing:** Audits staged changes, branch diffs, and GitHub pull requests directly in memory.
-* **Programmatic TypeScript API:** Embed `auditProject`, `auditSourceText`, `auditDiff`, `auditGitHubPR`, and custom rules via `defineRule` in your own CLIs and CI pipelines.
+* **Programmatic TypeScript API:** Embed `auditProject`, `auditSourceText`, `auditPolyglotText`, `auditDiff`, `auditGitHubPR`, and custom rules via `defineRule` in your own CLIs and CI pipelines.
 
 **[Read the full lite-audit documentation →](https://docs.docmd.io/lite-audit/)**
 

@@ -29,7 +29,7 @@ function readPackageVersion(): string {
 function printHelp(version: string): void {
   console.log(`
 lite-audit v${version}
-CodeQL-aligned AST security, secret, privacy, and supply-chain scanner for JS/TS.
+CodeQL-aligned AST & polyglot security, secret, privacy, and supply-chain scanner.
 
 Usage:
   lite-audit [dir] [options]

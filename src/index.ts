@@ -5,16 +5,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { auditPackageJsonText } from './analyzers/manifest.js';
+import { auditPolyglotText, POLYGLOT_EXTENSIONS } from './analyzers/polyglot.js';
 import {
   AST_EXTENSIONS,
   auditSourceText,
   extractEjsScriptPreservingLines,
+  extractHtmlScriptPreservingLines,
   hasInlineIgnore,
+  HTML_SCRIPT_EXTENSIONS,
   SOURCE_EXTENSIONS,
 } from './analyzers/source.js';
 import { auditWorkflowText } from './analyzers/workflow.js';
 import {
   DEFAULT_EXCLUDE_DIRS,
+  isMinifiedOrVendoredFile,
   loadAuditConfig,
   matchesPathPattern,
   normalizeOptions,
@@ -58,6 +62,8 @@ import type {
 
 export {
   AST_EXTENSIONS,
+  HTML_SCRIPT_EXTENSIONS,
+  POLYGLOT_EXTENSIONS,
   SOURCE_EXTENSIONS,
   DEFAULT_EXCLUDE_DIRS,
   RULE_CATALOG,
@@ -67,12 +73,15 @@ export {
   getRules,
   defineRule,
   defineConfig,
+  isMinifiedOrVendoredFile,
   loadAuditConfig,
   normalizeOptions,
   auditSourceText,
+  auditPolyglotText,
   auditPackageJsonText,
   auditWorkflowText,
   extractEjsScriptPreservingLines,
+  extractHtmlScriptPreservingLines,
   hasInlineIgnore,
   parseUnifiedDiff,
   applyUnifiedDiffToContent,
@@ -110,6 +119,10 @@ function isExcludedRelPath(relPath: string, opts: NormalizedAuditOptions): boole
     if (opts.excludeDirs.has(parts[i])) return true;
   }
   if (opts.exclude.length > 0 && matchesPathPattern(norm, opts.exclude)) return true;
+  const isExplicitlyIncluded = Boolean(
+    opts.include?.some((inc) => inc.replace(/\\/g, '/').replace(/^\.\//, '') === norm)
+  );
+  if (!isExplicitlyIncluded && isMinifiedOrVendoredFile(norm)) return true;
   return false;
 }
 
@@ -135,8 +148,23 @@ function routeFileAudit(
     return { scanned: true, findings: auditPackageJsonText(content, norm, opts) };
   }
 
-  if (AST_EXTENSIONS.has(ext) || (ext === '.ejs' && opts.allowTemplates)) {
+  if (
+    AST_EXTENSIONS.has(ext) ||
+    ((ext === '.ejs' || HTML_SCRIPT_EXTENSIONS.has(ext)) && opts.allowTemplates)
+  ) {
     return { scanned: true, findings: auditSourceText(content, norm, opts) };
+  }
+
+  if (POLYGLOT_EXTENSIONS.has(ext)) {
+    const polyFindings = auditPolyglotText(content, norm, opts);
+    if (opts.customRules.length > 0) {
+      const customHits = auditSourceText(content, norm, {
+        ...opts,
+        packs: new Set(['custom']),
+      });
+      return { scanned: true, findings: [...polyFindings, ...customHits] };
+    }
+    return { scanned: true, findings: polyFindings };
   }
 
   // Allow custom text rules targeting arbitrary file extensions (e.g. `.md`, `.toml`, `.html`)

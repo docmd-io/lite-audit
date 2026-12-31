@@ -99,6 +99,28 @@ export interface NormalizedAuditOptions {
   customRules: CustomRule[];
 }
 
+export function isMinifiedOrVendoredFile(relPath: string): boolean {
+  const base = path.basename(relPath.replace(/\\/g, '/')).toLowerCase();
+  if (
+    base.endsWith('.min.js') ||
+    base.endsWith('.min.mjs') ||
+    base.endsWith('.min.cjs') ||
+    base.endsWith('.bundle.js') ||
+    base.endsWith('.bundle.mjs')
+  ) {
+    return true;
+  }
+  if (
+    base.startsWith('vendor_') ||
+    base.startsWith('vendor-') ||
+    base.startsWith('vendor.') ||
+    /(?:[-_.]vendor)\.[a-z0-9]+$/.test(base)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function matchesPathPattern(relPath: string, patterns: Array<string | RegExp>): boolean {
   for (const pat of patterns) {
     if (typeof pat === 'string') {

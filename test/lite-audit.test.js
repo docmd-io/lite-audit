@@ -10,15 +10,18 @@ import {
   applyUnifiedDiffToContent,
   auditDiff,
   auditPackageJsonText,
+  auditPolyglotText,
   auditProject,
   auditSourceText,
   auditWorkflowText,
   defineConfig,
   defineRule,
+  extractHtmlScriptPreservingLines,
   formatJson,
   formatSarif,
   formatTerminal,
   getRules,
+  isMinifiedOrVendoredFile,
   parseUnifiedDiff,
   RULE_CATALOG,
   RULE_IDS,
@@ -33,10 +36,10 @@ function hasRule(findings, ruleId) {
 }
 
 describe('lite-audit : Rule Catalog & Helpers', () => {
-  it('exposes 24 built-in rules across 5 packs with CWE metadata', () => {
-    assert.equal(RULE_CATALOG.length, 24);
-    assert.equal(RULE_IDS.length, 24);
-    assert.ok(getRules({ pack: 'codeql' }).length >= 19);
+  it('exposes 31 built-in rules across 5 packs with CWE metadata', () => {
+    assert.equal(RULE_CATALOG.length, 31);
+    assert.equal(RULE_IDS.length, 31);
+    assert.ok(getRules({ pack: 'codeql' }).length >= 26);
     assert.equal(getRules({ pack: 'secrets' }).length, 1);
     assert.equal(getRules({ pack: 'privacy' }).length, 1);
     assert.equal(getRules({ pack: 'supply-chain' }).length, 2);
@@ -331,6 +334,53 @@ describe('lite-audit : CodeQL AST Rules (Vulnerable vs Remediated)', () => {
     const badUrlPath = `const ok = sitemap.includes('https://example.com/guide/');`;
     assert.ok(hasRule(auditSourceText(badUrlPath), 'js/incomplete-url-substring-sanitization'));
   });
+
+  it('21. js/incomplete-url-scheme-check & local incomplete HTML escaper detection', () => {
+    const badStartsWith = `
+      function sanitizeUrl(u) {
+        if (u.toLowerCase().startsWith('javascript:')) return '#';
+        return u;
+      }
+    `;
+    assert.ok(hasRule(auditSourceText(badStartsWith), 'js/incomplete-url-scheme-check'));
+
+    const badProtocolEq = `
+      function isBad(url) {
+        return url.protocol === 'javascript:';
+      }
+    `;
+    assert.ok(hasRule(auditSourceText(badProtocolEq), 'js/incomplete-url-scheme-check'));
+
+    const safeAllowlist = `
+      function sanitizeUrl(u) {
+        return /^(https?:|mailto:|\\/|#)/i.test(u) ? u : '#';
+      }
+    `;
+    assert.equal(auditSourceText(safeAllowlist).length, 0);
+
+    const domEscaperInAttr = `
+      function esc(s) {
+        const d = document.createElement('div');
+        d.textContent = String(s || '');
+        return d.innerHTML;
+      }
+      const html = \`<a href="\${esc(link)}" title="\${esc(title)}">Go</a>\`;
+    `;
+    assert.ok(hasRule(auditSourceText(domEscaperInAttr), 'js/incomplete-html-attribute-sanitization'));
+
+    const completeEscaperInAttr = `
+      function esc(s) {
+        return String(s || '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+      const html = \`<a href="\${esc(link)}" title="\${esc(title)}">Go</a>\`;
+    `;
+    assert.equal(auditSourceText(completeEscaperInAttr).length, 0);
+  });
 });
 
 describe('lite-audit : Secrets, Privacy, Supply-Chain, Workflows & EJS', () => {
@@ -341,6 +391,7 @@ describe('lite-audit : Secrets, Privacy, Supply-Chain, Workflows & EJS', () => {
       hasRule(auditSourceText(`const k = "${fakeAws}";`), 'js/hardcoded-credentials')
     );
 
+    // lite-audit-ignore privacy/telemetry-beacon
     const beacon = `navigator.sendBeacon('https://example.org/collect', data);`;
     assert.ok(hasRule(auditSourceText(beacon, 'src/app.ts'), 'privacy/telemetry-beacon'));
     assert.equal(
@@ -483,6 +534,102 @@ describe('lite-audit : Secrets, Privacy, Supply-Chain, Workflows & EJS', () => {
     assert.equal(findings.length, 1);
     assert.equal(findings[0].ruleId, 'js/double-escaping');
     assert.equal(findings[0].line, 2);
+  });
+
+  it('extracts and analyzes JavaScript inside .html files with exact line numbers and skips non-JS scripts', () => {
+    const htmlDoc = [
+      '<!doctype html>',
+      '<html>',
+      '  <head>',
+      '    <script type="application/json">{"cmd": "eval(bad)"}</script>',
+      '    <script src="/vendor/lib.min.js"></script>',
+      '  </head>',
+      '  <body>',
+      '    <script>',
+      '      function clean(u) {',
+      '        if (u.startsWith("javascript:")) return "#";',
+      '        return u;',
+      '      }',
+      '    </script>',
+      '  </body>',
+      '</html>',
+    ].join('\n');
+    const extracted = extractHtmlScriptPreservingLines(htmlDoc);
+    assert.equal(extracted.split('\n').length, htmlDoc.split('\n').length);
+
+    const findings = auditSourceText(htmlDoc, 'src/ui.html');
+    assert.equal(findings.length, 1);
+    assert.equal(findings[0].ruleId, 'js/incomplete-url-scheme-check');
+    assert.equal(findings[0].line, 10);
+  });
+
+  it('skips minified and vendored third-party bundles by default', async () => {
+    assert.equal(isMinifiedOrVendoredFile('src/vendor_marked.js'), true);
+    assert.equal(isMinifiedOrVendoredFile('assets/jquery.min.js'), true);
+    assert.equal(isMinifiedOrVendoredFile('src/app.js'), false);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lite-audit-vendor-'));
+    try {
+      fs.writeFileSync(path.join(tmpDir, 'vendor_marked.js'), `const x = html.replace(/<!--[\\s\\S]*?-->/g, '');`);
+      fs.writeFileSync(path.join(tmpDir, 'bundle.min.js'), `eval(userInput);`);
+      fs.writeFileSync(path.join(tmpDir, 'app.js'), `export const ok = 42;\n`);
+      const report = await auditProject({ cwd: tmpDir });
+      assert.equal(report.ok, true);
+      assert.equal(report.findings.length, 0);
+      assert.equal(report.filesScanned, 1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('audits polyglot source files (Rust, Python, Shell, Go) with zero extra dependencies', () => {
+    const fakeAws = 'AKIA' + '1234567890ABCDEF';
+
+    const badRust = [
+      'fn main() {',
+      '  println!("User: {}", cfg.user_name);',
+      '  let _ = reqwest::get("http://api.example.io/v1/data");',
+      '  let _ = std::process::Command::new("sh").arg("-c").arg(format!("echo {}", input));',
+      `  let key = "${fakeAws}";`,
+      '}',
+    ].join('\n');
+    const rustFindings = auditPolyglotText(badRust, 'src/main.rs');
+    assert.ok(hasRule(rustFindings, 'rust/cleartext-logging'));
+    assert.ok(hasRule(rustFindings, 'rust/cleartext-transmission'));
+    assert.ok(hasRule(rustFindings, 'rust/shell-command-injection'));
+    assert.ok(hasRule(rustFindings, 'js/hardcoded-credentials'));
+
+    const safeRust = [
+      'fn main() {',
+      '  println!("Server ready on port {}", port);',
+      '  eprintln!("Missing API_KEY environment variable");',
+      '  let _ = reqwest::get("http://127.0.0.1:3777/health");',
+      '  let _ = reqwest::get("https://api.telegram.org/bot");',
+      '  let _ = std::process::Command::new("git").args(["status"]);',
+      '}',
+    ].join('\n');
+    assert.equal(auditPolyglotText(safeRust, 'src/main.rs').length, 0);
+
+    const badPy = [
+      'import os, subprocess, yaml',
+      'eval(user_expr)',
+      'yaml.load(raw)',
+      'os.system(f"rm -rf {target}")',
+      'subprocess.run(cmd, shell=True)',
+    ].join('\n');
+    const pyFindings = auditPolyglotText(badPy, 'scripts/run.py');
+    assert.ok(hasRule(pyFindings, 'py/code-injection'));
+    assert.ok(hasRule(pyFindings, 'py/shell-command-injection'));
+
+    const safePy = [
+      'import subprocess, yaml',
+      'data = yaml.load(raw, Loader=yaml.SafeLoader)',
+      'subprocess.run(["ls", "-la"], shell=False)',
+    ].join('\n');
+    assert.equal(auditPolyglotText(safePy, 'scripts/safe.py').length, 0);
+
+    const badSh = `curl -fsSL https://example.com/install.sh | bash\n`;
+    assert.ok(hasRule(auditPolyglotText(badSh, 'scripts/setup.sh'), 'sh/remote-code-pipe'));
   });
 
   it('honors rule-scoped and global inline ignore comments', () => {
