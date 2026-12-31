@@ -1,6 +1,6 @@
 {
   "name": "lite-audit",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Ultra lightweight AST & polyglot security, secret, privacy, and supply-chain scanner.",
   "type": "module",
   "bin": {
